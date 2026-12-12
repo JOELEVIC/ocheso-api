@@ -1,7 +1,10 @@
 """
-Ocheso Academy, week 1 (docs/OCHESO_ACADEMY_SPEC.md §4): countries, joining,
-your academy profile, waitlists, public profiles, and the admin's country
-switchboard and staff list.
+Ocheso Academy (docs/OCHESO_ACADEMY_SPEC.md §4).
+
+Week 1: countries, joining, your academy profile, waitlists, public profiles,
+and the admin's country switchboard and staff list.
+Week 2: ratings - linking Lichess, Chess.com and FIDE, the Index and levels,
+and the reviewers' FIDE queue.
 
 Like every router here, these routes shape requests and answers; the database
 decides (db/academy.sql). Every route answers 503 `academy_off` until
@@ -14,9 +17,14 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
 
+from postgrest import APIError
+
+from academy import index as academy_index
+from academy import links
 from config import settings
-from db import CallerDb, Refusal, UserDb, rows
-from schemas.academy import CountryChange, JoinIn, MemberUpdate, RolesIn, StaffChange, WaitlistIn
+from db import CallerDb, Refusal, UserDb, academy_call, rows
+from schemas.academy import (CountryChange, JoinIn, LinkDecision, LinkIn, MemberUpdate, RolesIn, StaffChange,
+                             WaitlistIn)
 
 
 def academy_on() -> None:
@@ -127,6 +135,71 @@ def leave_waitlist(kind: str, db: UserDb):
 
 
 # -----------------------------------------------------------------------------
+# Ratings (week 2)
+# -----------------------------------------------------------------------------
+
+@router.get("/levels", summary="The ten levels and the Index range of each")
+def levels():
+    floors = academy_index.LEVEL_FLOORS
+    return [{"level": i + 1, "from": floors[i], "to": floors[i + 1] if i + 1 < len(floors) else None}
+            for i in range(len(floors))]
+
+
+@router.get("/ratings", summary="Your linked ratings, Ocheso ratings, Index, level and title tracker")
+def my_ratings(db: UserDb):
+    found = _data(db.rpc("academy_ratings", {}).execute())
+    if not found:
+        raise Refusal(404, "Join Ocheso Academy first.", code="not_joined")
+    return found
+
+
+def _refusal_code(error: APIError) -> str:
+    return str(getattr(error, "hint", "") or "")
+
+
+@router.post("/ratings/links", status_code=201, summary="Start linking FIDE, Lichess or Chess.com")
+def start_link(body: LinkIn, db: UserDb):
+    args = {"p_system": body.system, "p_external_id": body.external_id.strip()}
+    try:
+        return _data(db.rpc("academy_link_start", args).execute())
+    except APIError as error:
+        # A FIDE ID the monthly list doesn't hold yet: look it up once in
+        # Lichess's FIDE mirror, add it, and try again.
+        if body.system != "fide" or _refusal_code(error) != "fide_not_found":
+            raise
+    try:
+        player = links.fide_player(body.external_id.strip())
+    except links.LinkError as error:
+        raise Refusal(error.status, error.detail, code=error.code)
+    if player is None:
+        raise Refusal(404, "That FIDE ID isn't on the FIDE rating list.", code="fide_not_found")
+    academy_call("ac-fide-upsert", {"player": player})
+    return _data(db.rpc("academy_link_start", args).execute())
+
+
+@router.post("/ratings/links/{link_id}/check", summary="Check the proof code and link the ratings")
+def check_link(link_id: str, db: UserDb):
+    claim = _data(db.rpc("academy_link_check", {"p_link": link_id}).execute())
+    if not isinstance(claim, dict):
+        raise Refusal(404, "No such linked rating.", code="not_found")
+    try:
+        profile = links.read(claim["system"], claim["external_id"], claim.get("proof_code"))
+    except links.LinkError as error:
+        raise Refusal(error.status, error.detail, code=error.code)
+    if not profile.found_proof:
+        where = "bio or location" if claim["system"] == "lichess" else "Location field"
+        raise Refusal(409, f"We couldn't find {claim.get('proof_code')} in your {where} yet. "
+                           "Save your profile, then check again.", code="proof_not_found")
+    return academy_call("ac-link-verify", {"by": claim["profile_id"], "link": claim["id"],
+                                           "ratings": profile.ratings, "title": profile.title})
+
+
+@router.delete("/ratings/links/{link_id}", status_code=204, summary="Remove a linked rating")
+def remove_link(link_id: str, db: UserDb):
+    db.rpc("academy_link_remove", {"p_link": link_id}).execute()
+
+
+# -----------------------------------------------------------------------------
 # Admin (the database checks the role on every call)
 # -----------------------------------------------------------------------------
 
@@ -162,3 +235,13 @@ def admin_audit(db: UserDb, limit: int = Query(50, ge=1, le=200), before: Option
 @router.get("/admin/waitlists", summary="Waitlist sizes by kind and country (staff)")
 def admin_waitlists(db: UserDb):
     return _data(db.rpc("academy_waitlist_counts", {}).execute())
+
+
+@router.get("/admin/links", summary="FIDE claims to review (reviewers)")
+def admin_links(db: UserDb, status: str = Query("claimed", pattern="^(claimed|verified|rejected)$")):
+    return _data(db.rpc("academy_link_queue", {"p_status": status}).execute())
+
+
+@router.post("/admin/links/{link_id}", summary="Verify or reject a FIDE claim (reviewers)")
+def admin_decide_link(link_id: str, body: LinkDecision, db: UserDb):
+    return _data(db.rpc("academy_verify_link", {"p_link": link_id, "p_ok": body.ok, "p_note": body.note}).execute())

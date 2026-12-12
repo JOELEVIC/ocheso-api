@@ -281,4 +281,177 @@ denied("an academy kind is refused by the autopilot's dispatcher",
 denied("an academy kind is refused by the embed dispatcher",
        f"select embed_call({signed('ac-ping', {})})", ANON)
 
+
+# =============================================================================
+# Week 2: ratings, the Index and levels
+# =============================================================================
+sys.path[:0] = [str(__import__("pathlib").Path(__file__).resolve().parents[2] / "core")]
+import random  # noqa: E402
+
+from academy import glicko2 as g2  # noqa: E402
+from academy import index as ix  # noqa: E402
+
+# Glicko-2: the SQL copy against the Python reference, 1,000 random games.
+rnd = random.Random(2027)
+cases = [(rnd.uniform(400, 2800), rnd.uniform(30, 350), rnd.uniform(0.03, 0.09), rnd.uniform(400, 2800),
+          rnd.uniform(30, 350), rnd.choice([0, 0.5, 1]), rnd.choice([0, 0, rnd.uniform(0, 400)]))
+         for _ in range(1000)]
+vals = ",".join(f"({i},{a!r},{b!r},{c!r},{d!r},{e!r},{f!r},{g!r})" for i, (a, b, c, d, e, f, g) in enumerate(cases))
+out = value("select string_agg(n || ':' || u.rating || ':' || u.rd || ':' || u.vol, ';' order by n) from (values "
+            + vals + ") v(n, r, rd, vol, o, ord, s, d), private.glicko2_update(r, rd, vol, o, ord, s, d) u")
+worst = 0.0
+for row, case in zip(out.split(";"), cases):
+    _, r, rd, vol = row.split(":")
+    ref = g2.update(*case)
+    worst = max(worst, abs(float(r) - ref.rating), abs(float(rd) - ref.rd), abs(float(vol) - ref.vol) * 1000)
+check("Glicko-2 in SQL matches the Python reference to 0.01 over 1,000 games", worst < 0.01, f"worst {worst}")
+check("players can't call the Glicko function", not sql("select private.glicko2_update(1500,350,0.06,1500,350,1)",
+                                                        ADULT)[0])
+
+levels = value("select string_agg(private.level_of(v)::text, ',' order by v) from unnest(array[0,799,800,999,1000,"
+               "1599,1600,2199,2200,2399,2400,2900]) v")
+check("levels follow the bands", levels == ",".join(str(ix.level_of(v)) for v in
+                                                    [0, 799, 800, 999, 1000, 1599, 1600, 2199, 2200, 2399, 2400, 2900]),
+      levels)
+check("pools follow the estimated duration",
+      value("select string_agg(private.pool_of(b, i), ',') from (values (60,0),(120,2),(600,0),(900,15)) v(b, i)")
+      == "bullet,blitz,rapid,classical")
+
+# Linking Lichess and Chess.com: a proof code, then the API's signed answer.
+link = json.loads(allowed("a member starts linking Lichess", "select academy_link_start('lichess', 'Ada_Plays')",
+                          ADULT) or "{}")
+check("the claim has a proof code and the username in lower case",
+      str(link.get("proof_code", "")).startswith("OCH-") and link.get("external_id") == "ada_plays", json.dumps(link))
+denied("someone not in the academy can't link", "select academy_link_start('lichess', 'sam')", STRANGER, "not_joined")
+denied("a nonsense username is refused", "select academy_link_start('lichess', 'a b;c')", ADULT, "invalid_username")
+allowed("the owner may check their claim", f"select academy_link_check('{link.get('id')}') ->> 'proof_code'", ADULT,
+        link.get("proof_code"))
+denied("nobody else may", f"select academy_link_check('{link.get('id')}')", EDGE, "not_found")
+denied("a verification signed for someone else is refused",
+       f"select academy_call({signed('ac-link-verify', {'by': EDGE, 'link': link.get('id'), 'ratings': {}})})", ANON,
+       "not_found")
+lichess = {"rapid": {"r": 2000, "games": 300}, "blitz": {"r": 2100, "games": 12}}
+allowed("the API's signed check verifies the link",
+        f"select academy_call({signed('ac-link-verify', {'by': ADULT, 'link': link.get('id'), 'ratings': lichess})})"
+        " ->> 'status'", ANON, "verified")
+idx = json.loads(allowed("the Index follows at once", "select academy_ratings() -> 'index'", ADULT) or "{}")
+ref = ix.compute([ix.Source("lichess", "rapid", 2000, games=300), ix.Source("lichess", "blitz", 2100, games=12)])
+check("the SQL Index matches the Python one (blitz with 12 games doesn't count)",
+      idx.get("value") == ref.value and idx.get("confidence") == ref.confidence and idx.get("level") == ref.level
+      and len(idx.get("sources", [])) == 1, json.dumps(idx))
+check("version 1 is marked provisional", idx.get("provisional") is True)
+denied("a player can't write their own Index", f"update ocheso_index set value = 2800 where profile_id = '{ADULT}'",
+       ADULT)
+denied("a player can't verify their own link by writing the table",
+       f"update linked_ratings set status = 'verified' where profile_id = '{ADULT}'", ADULT)
+
+denied("another member can't claim an account someone has proved",
+       "select academy_link_start('lichess', 'ada_plays')", EDGE, "already_linked")
+
+cc = json.loads(allowed("linking Chess.com too", "select academy_link_start('chesscom', 'adachess')", ADULT) or "{}")
+allowed("verified the same way",
+        f"select academy_call({signed('ac-link-verify', {'by': ADULT, 'link': cc.get('id'), 'ratings': {'rapid': {'r': 1600, 'games': 50}}})})"
+        " ->> 'status'", ANON, "verified")
+two = ix.compute([ix.Source("lichess", "rapid", 2000, games=300), ix.Source("chesscom", "rapid", 1600, games=50)])
+allowed("two online sources: medium confidence, the weighted mean",
+        "select (academy_ratings() -> 'index' ->> 'value') || ':' || (academy_ratings() -> 'index' ->> 'confidence')",
+        ADULT, f"{two.value}:{two.confidence}")
+allowed("the daily refresh updates a verified link",
+        f"select academy_call({signed('ac-link-refresh', {'link': cc.get('id'), 'ratings': {'rapid': {'r': 1700, 'games': 60}}})})"
+        " ->> 'refreshed'", ANON, "true")
+allowed("removing a link recomputes the Index", f"select academy_link_remove('{cc.get('id')}')", ADULT)
+allowed("back to the Lichess-only Index", "select academy_ratings() -> 'index' ->> 'value'", ADULT, str(ref.value))
+
+# FIDE: the list, the name and birth-year match, the reviewer.
+value(f"update profiles set display_name = 'Adaeze Okafor' where id = '{ADULT}'")
+denied("an ID not on the list is refused", "select academy_link_start('fide', '8500999')", ADULT, "fide_not_found")
+allowed("the API adds a player from Lichess's FIDE mirror",
+        f"select academy_call({signed('ac-fide-upsert', {'player': {'fide_id': '8500123', 'name': 'Okafor, Adaeze', 'fed': 'NGR', 'b_year': adult_year, 'standard': 1750, 'rapid': 1700}})}) ->> 'ok'",
+        ANON, "true")
+value("insert into private.fide_players (fide_id, name, b_year, standard) values (8500777, 'Someone, Else', 1980, 2100)"
+      " on conflict do nothing")
+denied("someone else's FIDE ID is refused", "select academy_link_start('fide', '8500777')", ADULT, "fide_mismatch")
+fide = json.loads(allowed("a matching FIDE ID is claimed", "select academy_link_start('fide', '8500123')", ADULT)
+                  or "{}")
+check("a claimed FIDE rating carries the list's numbers but no proof code",
+      fide.get("status") == "claimed" and fide.get("proof_code") is None
+      and fide.get("ratings", {}).get("classical", {}).get("r") == 1750, json.dumps(fide))
+allowed("a claimed FIDE rating doesn't count toward the Index", "select academy_ratings() -> 'index' ->> 'value'",
+        ADULT, str(ref.value))
+denied("a FIDE claim can't be checked automatically", f"select academy_link_check('{fide.get('id')}')", ADULT,
+       "not_checkable")
+denied("members can't see the review queue", "select academy_link_queue('claimed')", ADULT, "staff_only")
+allowed("a Nigeria reviewer sees the claim with the list's row beside it",
+        "select academy_link_queue('claimed') -> 0 -> 'fide' ->> 'name'", ADMIN2, "Okafor, Adaeze")
+denied("a reviewer for another country can't decide it", f"select academy_verify_link('{fide.get('id')}', true)",
+       SUPPORT_GH, "staff_only")
+allowed("the reviewer verifies it", f"select academy_verify_link('{fide.get('id')}', true, 'ID checked') ->> 'status'",
+        ADMIN2, "verified")
+three = ix.compute([ix.Source("lichess", "rapid", 2000, games=300), ix.Source("fide", "classical", 1750),
+                    ix.Source("fide", "rapid", 1700)])
+allowed("a verified FIDE rating makes the Index high confidence",
+        "select (academy_ratings() -> 'index' ->> 'value') || ':' || (academy_ratings() -> 'index' ->> 'confidence')",
+        ADULT, f"{three.value}:high")
+allowed("the decision is in the audit log",
+        f"select count(*) from private.academy_audit where action = 'link.verify' and subject_id = '{fide.get('id')}'",
+        None, "1")
+allowed("the title tracker counts down from the verified standard rating",
+        "select academy_ratings() -> 'titles' -> 'thresholds' -> 0 ->> 'to_go'", ADULT, "250")
+allowed("the public profile shows the Index and verified ratings only",
+        "select (academy_profile((select username from profiles where id = '" + ADULT + "')) -> 'index' ->> 'level')"
+        " || ':' || jsonb_array_length(academy_profile((select username from profiles where id = '" + ADULT
+        + "')) -> 'ratings')", ANON, f"{three.level}:2")
+
+# The rating hook: a rated chess game between two members moves both Glicko ratings.
+B1, B2, OUT = (str(uuid.uuid4()) for _ in range(3))
+for uid, email in [(B1, "b1@academy.test"), (B2, "b2@academy.test"), (OUT, "out@academy.test")]:
+    value(f"insert into auth.users (id, email) values ('{uid}', '{email}')")
+allowed("a second player joins", join(B1, adult_year, 5) + " is not null", B1, "t")
+allowed("a third player joins", join(B2, adult_year, 6) + " is not null", B2, "t")
+
+
+def play(white: str, black: str, result: str, base: int = 600, inc: int = 0, rated: bool = True) -> str:
+    tid = value(f"insert into tournaments (owner_id, title, game, variant, format, clock_base_s, clock_increment_s, "
+                f"starts_at, rounds_count) values ('{white}', 'Academy rated', 'chess', 'standard', 'swiss', {base}, "
+                f"{inc}, now(), 1) returning id")
+    if not rated:
+        value(f"update tournaments set rated = false where id = '{tid}'")
+    gid = value(f"insert into games (tournament_id, white_id, black_id, status, position, white_ms, black_ms, ply) "
+                f"values ('{tid}', '{white}', '{black}', 'live', 'x', 600000, 600000, 20) returning id")
+    value(f"select private.finish_game('{gid}', '{result}', 'checkmate')")
+    return gid
+
+
+play(B1, B2, "white")
+allowed("the winner's rapid rating went up",
+        f"select rating > 1500 and games = 1 from ocheso_ratings where profile_id = '{B1}' and pool = 'rapid'", B1, "t")
+allowed("the loser's went down by the same amount",
+        f"select round((select rating from ocheso_ratings where profile_id = '{B1}' and pool = 'rapid') + rating) "
+        f"from ocheso_ratings where profile_id = '{B2}' and pool = 'rapid'", None, "3000")
+exp = g2.update(1500, 350, 0.06, 1500, 350, 1)
+allowed("the database used the reference arithmetic",
+        f"select round(rating) from ocheso_ratings where profile_id = '{B1}' and pool = 'rapid'", B1,
+        str(round(exp.rating)))
+allowed("both games are in the history", f"select count(*) from rating_history where pool = 'rapid'", None, "2")
+denied("nobody reads another player's ratings table row",
+       f"select 1/count(*) from ocheso_ratings where profile_id = '{B1}'", B2)
+play(B1, B2, "draw", base=60)
+allowed("bullet isn't rated for the academy",
+        f"select count(*) from ocheso_ratings where profile_id = '{B1}' and pool <> 'rapid'", None, "0")
+play(B1, B2, "draw", rated=False)
+allowed("an unrated tournament changes nothing",
+        f"select games from ocheso_ratings where profile_id = '{B1}' and pool = 'rapid'", None, "1")
+play(B1, OUT, "white", base=3600)
+allowed("a game against someone outside the academy changes nothing",
+        f"select count(*) from ocheso_ratings where profile_id = '{B1}' and pool = 'classical'", None, "0")
+allowed("the Elo rating still moves as before (Platforms untouched)",
+        f"select chess_rating <> 1500 from profiles where id = '{B1}'", None, "t")
+value(f"update ocheso_ratings set last_at = now() - interval '200 days' where profile_id = '{B2}'")
+rd_before = value(f"select rd from ocheso_ratings where profile_id = '{B2}' and pool = 'rapid'")
+play(B2, B1, "black")
+allowed("idle time widens the deviation before the next game",
+        f"select rating_history.rd > 0 from rating_history where profile_id = '{B2}' order by at desc limit 1", None, "t")
+check("the idle player's RD was widened before the game counted", rd_before != value(
+    f"select rd from ocheso_ratings where profile_id = '{B2}' and pool = 'rapid'"))
+
 sys.exit(1 if report() else 0)

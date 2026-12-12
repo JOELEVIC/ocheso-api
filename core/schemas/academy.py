@@ -64,3 +64,21 @@ class StaffChange(BaseModel):
     role: Literal["admin", "reviewer", "editor", "finance", "support"]
     country: Optional[str] = Field(default=None, pattern=r"^[A-Z]{2}$")
     on: bool
+
+
+class LinkIn(BaseModel):
+    """Start linking a rating: a FIDE ID, or a Lichess / Chess.com username."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    system: Literal["fide", "lichess", "chesscom"]
+    external_id: str = Field(min_length=2, max_length=40)
+
+
+class LinkDecision(BaseModel):
+    """A reviewer's decision on a FIDE claim."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ok: bool
+    note: Optional[str] = Field(default=None, max_length=500)

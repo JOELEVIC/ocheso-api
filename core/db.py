@@ -128,6 +128,7 @@ def jwt_db(authorization: Optional[str]) -> SyncPostgrestClient:
 #   embed_call   emb-*   embed sessions and the frame's public reads
 #   org_call     org-*   a platform's server holding an ochs_ key
 #   system_call  sys-*   the autopilot tick
+#   academy_call ac-*    Ocheso Academy: link checks, later payments and payouts
 # -----------------------------------------------------------------------------
 def _dispatch(fn: str, kind: str, body: dict, off: str) -> Any:
     payload, sig = sign_request(kind, body, off=off)
@@ -144,6 +145,11 @@ def org_call(kind: str, body: dict) -> Any:
 
 def system_call(kind: str, body: dict) -> Any:
     return _dispatch("system_call", kind, body, "The autopilot isn't switched on yet: the API has no signing key.")
+
+
+def academy_call(kind: str, body: dict) -> Any:
+    """Ocheso Academy's dispatcher (db/academy.sql): ac-* kinds only."""
+    return _dispatch("academy_call", kind, body, "Ocheso Academy isn't switched on yet: the API has no signing key.")
 
 
 CallerDb = Annotated[SyncPostgrestClient, Depends(caller_db)]

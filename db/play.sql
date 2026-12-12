@@ -282,6 +282,10 @@ begin
   where id = p_game
   returning * into g;
   perform private.rate(g);
+  -- Ocheso Academy's Glicko-2 (db/academy.sql), when that file is applied.
+  if to_regprocedure('private.rate_academy(public.games)') is not null then
+    execute 'select private.rate_academy($1)' using g;
+  end if;
   perform private.close_round(g.round_id);
   return g;
 end $$;
