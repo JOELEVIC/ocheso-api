@@ -82,3 +82,68 @@ class LinkDecision(BaseModel):
 
     ok: bool
     note: Optional[str] = Field(default=None, max_length=500)
+
+
+# -----------------------------------------------------------------------------
+# Coaches (week 3)
+# -----------------------------------------------------------------------------
+class CoachUpdate(BaseModel):
+    """A coach's profile and prices (academy_coach_update). Only the fields
+    sent change; send trial_price_minor: null to stop offering a trial."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    headline: Optional[str] = Field(default=None, max_length=90)
+    bio: Optional[str] = Field(default=None, max_length=1200)
+    price_minor: Optional[int] = Field(default=None, gt=0)
+    trial_price_minor: Optional[int] = Field(default=None, gt=0)
+    lesson_minutes: Optional[list[Literal[30, 45, 60, 90]]] = Field(default=None, min_length=1, max_length=4)
+    video_link_hint: Optional[str] = Field(default=None, max_length=60)
+
+
+class AvailabilitySlot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    weekday: int = Field(ge=0, le=6)          # 0 = Sunday
+    start_min: int = Field(ge=0, le=1425)
+    end_min: int = Field(ge=15, le=1440)
+
+
+class TimeOffIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    starts_at: str = Field(alias="from", min_length=10, max_length=40)
+    ends_at: str = Field(alias="to", min_length=10, max_length=40)
+
+
+class CoachSubmit(BaseModel):
+    """Paths are the coach's own uploads in the academy-private bucket."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id_path: Optional[str] = Field(default=None, max_length=200)
+    sample_path: Optional[str] = Field(default=None, max_length=200)
+    sample_url: Optional[str] = Field(default=None, pattern=r"^https://\S{4,250}$")
+
+
+class CoachPause(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    paused: bool
+
+
+class CoachReview(BaseModel):
+    """A reviewer's decision on the ID, the sample, or both."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id_ok: Optional[bool] = None
+    sample_ok: Optional[bool] = None
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class CoachStatusIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["paused", "removed"]
+    note: str = Field(min_length=1, max_length=500)

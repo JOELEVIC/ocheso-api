@@ -120,3 +120,36 @@ create or replace function net.http_post(
   insert into net.sent (url, body, headers, timeout_milliseconds)
   values (url, body, headers, timeout_milliseconds) returning id;
 $$;
+
+-- Storage, as far as db/academy.sql uses it: buckets, objects under row level
+-- security, and storage.foldername() with Supabase's meaning (the path's
+-- folders, without the file name). Uploads in tests are inserts into
+-- storage.objects as the uploading user, which is what Storage itself does.
+create schema if not exists storage;
+create table if not exists storage.buckets (
+  id                 text primary key,
+  name               text not null,
+  public             boolean default false,
+  file_size_limit    bigint,
+  allowed_mime_types text[]
+);
+create table if not exists storage.objects (
+  id         uuid primary key default extensions.gen_random_uuid(),
+  bucket_id  text references storage.buckets(id),
+  name       text,
+  owner      uuid default auth.uid(),
+  metadata   jsonb,
+  created_at timestamptz default now(),
+  unique (bucket_id, name)
+);
+alter table storage.objects enable row level security;
+create or replace function storage.foldername(name text) returns text[] language plpgsql immutable as $$
+declare
+  parts text[] := string_to_array(name, '/');
+begin
+  return parts[1:array_length(parts, 1) - 1];
+end $$;
+grant usage on schema storage to anon, authenticated;
+grant all on storage.objects to anon, authenticated;
+grant select on storage.buckets to anon, authenticated;
+grant execute on function storage.foldername(text) to anon, authenticated;

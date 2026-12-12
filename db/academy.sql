@@ -19,6 +19,8 @@
 --   ocheso_ratings      Glicko-2 per pool from rated academy games (week 2)
 --   linked_ratings      FIDE / Lichess / Chess.com ratings a player proved
 --   ocheso_index        those mapped onto one number and a Level 1-10
+--   coaches             applications, the listing bar, availability, time off,
+--                       payout accounts, search and the storefront (week 3)
 --   academy_call        the signed dispatcher (ac-ping, ac-link-*, ac-fide-upsert)
 --
 -- Errors: academy functions raise SQLSTATE 'OA' + the HTTP status (OA400,
@@ -242,11 +244,7 @@ drop trigger if exists academy_members_guard on public.academy_members;
 create trigger academy_members_guard before insert or update on public.academy_members
   for each row execute function private.academy_members_guard();
 
--- The coach behind an invite code. Coaches arrive in week 3 (spec §3.3), which
--- replaces this with a lookup on public.coaches; until then no code resolves.
-create or replace function private.ac_coach_by_invite(p_code text)
-returns uuid language sql stable as $$ select null::uuid $$;
-revoke all on function private.ac_coach_by_invite(text) from public, anon, authenticated;
+-- The coach behind an invite code: private.ac_coach_by_invite, with the coaches (week 3).
 
 -- =============================================================================
 -- Ratings, the Index and levels (week 2, spec §3.4)
@@ -1220,6 +1218,940 @@ begin
    where private.fide_players.source = 'lichess';
   return jsonb_build_object('ok', true);
 end $$;
+
+-- =============================================================================
+-- Coaches (week 3, spec §3.3 and §3.6)
+-- =============================================================================
+-- A member applies (draft), fills in a profile and prices, uploads an ID
+-- document and a sample lesson, and submits. A reviewer in their country
+-- checks the ID and the sample; the coach is listed only when the listing bar
+-- holds (ac_listing_missing). Everything here is written through functions:
+-- the tables are read-only to people, and public pages read through
+-- coach_search() and academy_coach_page(), which show listed coaches only.
+--
+-- Pipeline (coaches.status):
+--   draft          the coach is editing; a refusal sends them back here
+--   submitted      waiting for the ID check (and the sample)
+--   sample_review  ID passed; waiting for the sample, or for the rest of the bar
+--   listed         bookable, in search
+--   paused         by the coach (they can resume) or by staff (staff relist)
+--   removed        by staff; final
+do $$ begin
+  create type public.academy_coach_status as enum
+    ('draft', 'submitted', 'sample_review', 'listed', 'paused', 'removed');
+exception when duplicate_object then null; end $$;
+
+create table if not exists public.coaches (
+  profile_id        uuid primary key references public.academy_members(profile_id) on delete cascade,
+  status            public.academy_coach_status not null default 'draft',
+  headline          text check (char_length(headline) <= 90),
+  bio               text check (char_length(bio) <= 1200),
+  -- FIDE titles, from a verified FIDE link only (ac_coach_refresh).
+  titles            text[] not null default '{}',
+  -- Per 60 minutes, in minor units of `currency`.
+  price_minor       bigint check (price_minor > 0),
+  trial_price_minor bigint check (trial_price_minor > 0),
+  currency          text not null check (currency ~ '^[A-Z]{3}$'),
+  lesson_minutes    int[] not null default '{60}'
+                    check (cardinality(lesson_minutes) between 1 and 4 and lesson_minutes <@ array[30, 45, 60, 90]),
+  badge             text not null default 'none' check (badge in ('none', 'verified')),
+  -- Completed, paid lesson hours. Written by the tick (week 5).
+  hours_taught      numeric(8, 2) not null default 0,
+  invite_code       text unique not null default upper(encode(extensions.gen_random_bytes(4), 'hex')),
+  video_link_hint   text check (char_length(video_link_hint) <= 60),
+  -- In the private bucket academy-private, under the coach's own folder.
+  id_document_path  text,
+  id_check          text not null default 'none' check (id_check in ('none', 'submitted', 'passed', 'failed')),
+  -- The sample lesson: an upload, or a link (an unlisted video) for coaches
+  -- whose connection can't carry a large upload.
+  sample_video_path text,
+  sample_url        text check (sample_url ~ '^https://\S{4,250}$'),
+  sample_check      text not null default 'none' check (sample_check in ('none', 'submitted', 'approved', 'rejected')),
+  reviewed_by       uuid references public.profiles(id) on delete set null,
+  reviewed_at       timestamptz,
+  review_note       text check (char_length(review_note) <= 500),
+  paused_by         text check (paused_by in ('coach', 'staff')),
+  submitted_at      timestamptz,
+  listed_at         timestamptz,
+  created_at        timestamptz not null default now(),
+  updated_at        timestamptz not null default now(),
+  -- The trial is at least half off.
+  check (trial_price_minor is null or price_minor is null or trial_price_minor * 2 <= price_minor)
+);
+create index if not exists coaches_status on public.coaches (status);
+
+drop trigger if exists coaches_touch on public.coaches;
+create trigger coaches_touch before update on public.coaches
+  for each row execute function public.touch_updated_at();
+
+-- The weekly pattern, in the coach's own time zone (academy_members.timezone).
+-- weekday: 0 = Sunday ... 6 = Saturday. Minutes from midnight, on a 15-minute grid.
+create table if not exists public.coach_availability (
+  coach_id  uuid not null references public.coaches(profile_id) on delete cascade,
+  weekday   smallint not null check (weekday between 0 and 6),
+  start_min int not null check (start_min between 0 and 1425 and start_min % 15 = 0),
+  end_min   int not null check (end_min between 15 and 1440 and end_min % 15 = 0),
+  primary key (coach_id, weekday, start_min),
+  check (start_min < end_min)
+);
+
+create table if not exists public.coach_time_off (
+  coach_id uuid not null references public.coaches(profile_id) on delete cascade,
+  during   tstzrange not null check (not isempty(during) and not lower_inf(during) and not upper_inf(during)),
+  primary key (coach_id, during)
+);
+
+-- Where a coach is paid. Week 5 fills it through a signed request (Paystack
+-- resolves the account and creates the transfer recipient); it is here now
+-- because the listing bar needs a verified one.
+create table if not exists public.coach_payout_accounts (
+  profile_id     uuid primary key references public.coaches(profile_id) on delete cascade,
+  provider       text not null default 'paystack' check (provider in ('paystack')),
+  bank_code      text not null,
+  bank_name      text,
+  account_last4  text check (account_last4 ~ '^[0-9]{4}$'),
+  account_name   text,
+  recipient_code text,
+  verified_at    timestamptz,
+  created_at     timestamptz not null default now(),
+  updated_at     timestamptz not null default now()
+);
+
+alter table public.coaches               enable row level security;
+alter table public.coach_availability    enable row level security;
+alter table public.coach_time_off        enable row level security;
+alter table public.coach_payout_accounts enable row level security;
+
+-- Your own rows; reviewers (and support) see their countries' coaches.
+drop policy if exists coaches_read on public.coaches;
+create policy coaches_read on public.coaches
+  for select to authenticated
+  using (profile_id = auth.uid()
+         or exists (select 1 from academy_members m where m.profile_id = coaches.profile_id
+                     and (private.academy_is('reviewer', m.country) or private.academy_is('support', m.country))));
+drop policy if exists coach_availability_read on public.coach_availability;
+create policy coach_availability_read on public.coach_availability
+  for select to authenticated using (coach_id = auth.uid());
+drop policy if exists coach_time_off_read on public.coach_time_off;
+create policy coach_time_off_read on public.coach_time_off
+  for select to authenticated using (coach_id = auth.uid());
+drop policy if exists coach_payout_accounts_read on public.coach_payout_accounts;
+create policy coach_payout_accounts_read on public.coach_payout_accounts
+  for select to authenticated using (profile_id = auth.uid());
+
+revoke all on public.coaches, public.coach_availability, public.coach_time_off, public.coach_payout_accounts
+  from public, anon, authenticated;
+grant select on public.coaches, public.coach_availability, public.coach_time_off to authenticated;
+-- Never the recipient code: it is Paystack's handle for sending money.
+grant select (profile_id, provider, bank_name, account_last4, account_name, verified_at)
+  on public.coach_payout_accounts to authenticated;
+
+-- -----------------------------------------------------------------------------
+-- Uploads: ID documents and sample lessons (Supabase Storage)
+-- -----------------------------------------------------------------------------
+-- A private bucket. Each person writes only under their own folder,
+--   <profile id>/id/...      an ID document (image or PDF)
+--   <profile id>/sample/...  a sample lesson video
+-- and reads only their own files; reviewers read their countries' members'
+-- files (by a signed URL made with their own token). Nobody updates a file;
+-- a new upload is a new name. Kept in a block so a database without Storage
+-- (the test stack before its shim) still applies.
+do $storage$
+begin
+  if to_regclass('storage.objects') is null then
+    return;
+  end if;
+  insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+  values ('academy-private', 'academy-private', false, 52428800,
+          array['image/jpeg', 'image/png', 'image/webp', 'application/pdf',
+                'video/mp4', 'video/webm', 'video/quicktime'])
+  on conflict (id) do update
+     set public = false, file_size_limit = excluded.file_size_limit, allowed_mime_types = excluded.allowed_mime_types;
+
+  execute 'drop policy if exists academy_private_insert on storage.objects';
+  execute $p$
+    create policy academy_private_insert on storage.objects for insert to authenticated
+      with check (bucket_id = 'academy-private'
+                  and (storage.foldername(name))[1] = auth.uid()::text
+                  and (storage.foldername(name))[2] in ('id', 'sample')
+                  and exists (select 1 from public.academy_members m where m.profile_id = auth.uid()))
+  $p$;
+  execute 'drop policy if exists academy_private_read on storage.objects';
+  execute $p$
+    create policy academy_private_read on storage.objects for select to authenticated
+      using (bucket_id = 'academy-private'
+             and ((storage.foldername(name))[1] = auth.uid()::text
+                  or exists (select 1 from public.academy_members m
+                              where m.profile_id::text = (storage.foldername(name))[1]
+                                and private.academy_is('reviewer', m.country))))
+  $p$;
+  execute 'drop policy if exists academy_private_delete on storage.objects';
+  execute $p$
+    create policy academy_private_delete on storage.objects for delete to authenticated
+      using (bucket_id = 'academy-private' and (storage.foldername(name))[1] = auth.uid()::text)
+  $p$;
+end
+$storage$;
+
+-- Whether an uploaded file is there. True where Storage isn't (a bare test
+-- database): the path rules below still hold.
+create or replace function private.ac_upload_exists(p_path text)
+returns boolean language plpgsql stable security definer set search_path = public, extensions as $$
+declare
+  found_it boolean;
+begin
+  if to_regclass('storage.objects') is null then
+    return true;
+  end if;
+  execute 'select exists (select 1 from storage.objects where bucket_id = $1 and name = $2)'
+     into found_it using 'academy-private', p_path;
+  return found_it;
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- Coaches: helpers
+-- -----------------------------------------------------------------------------
+
+-- What still stands between a coach and a listing (spec §3.3, "the listing
+-- bar"). Empty: they can be listed.
+create or replace function private.ac_listing_missing(p_coach uuid)
+returns text[] language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(array_remove(array[
+    case when c.headline is null or c.bio is null or c.price_minor is null then 'profile' end,
+    case when c.id_check <> 'passed' then 'id_check' end,
+    case when c.sample_check <> 'approved' then 'sample' end,
+    case when not exists (select 1 from linked_ratings l where l.profile_id = c.profile_id and l.status = 'verified')
+           or not exists (select 1 from ocheso_index i where i.profile_id = c.profile_id
+                           and i.value >= 1600 and i.confidence in ('medium', 'high'))
+         then 'index' end,
+    case when not exists (select 1 from coach_payout_accounts a
+                           where a.profile_id = c.profile_id and a.verified_at is not null) then 'payout_account' end,
+    case when not coalesce(ac.payouts_on, false) then 'payouts_off' end
+  ], null), '{}')
+    from coaches c
+    join academy_members m on m.profile_id = c.profile_id
+    left join academy_countries ac on ac.code = m.country
+   where c.profile_id = p_coach
+$$;
+
+-- The badge and titles, from FIDE: "verified" for a FIDE title or any verified
+-- FIDE rating. Run whenever a FIDE link changes, and at listing.
+create or replace function private.ac_coach_refresh(p_profile uuid)
+returns void language sql security definer set search_path = public, extensions as $$
+  update coaches c
+     set badge = case when exists (select 1 from linked_ratings l
+                                    where l.profile_id = c.profile_id and l.system = 'fide' and l.status = 'verified'
+                                      and (l.title is not null or l.ratings <> '{}'::jsonb))
+                      then 'verified' else 'none' end,
+         titles = coalesce((select array[l.title] from linked_ratings l
+                             where l.profile_id = c.profile_id and l.system = 'fide' and l.status = 'verified'
+                               and l.title is not null), '{}')
+   where c.profile_id = p_profile;
+$$;
+
+create or replace function private.ac_coach_refresh_trigger()
+returns trigger language plpgsql security definer set search_path = public, extensions as $$
+begin
+  perform private.ac_coach_refresh(coalesce(new.profile_id, old.profile_id));
+  return null;
+end $$;
+drop trigger if exists linked_ratings_coach on public.linked_ratings;
+create trigger linked_ratings_coach after insert or update or delete on public.linked_ratings
+  for each row execute function private.ac_coach_refresh_trigger();
+
+-- The coach behind an invite code (spec §3.8). Any coach who isn't removed:
+-- a coach shares the link while their application is still in review.
+create or replace function private.ac_coach_by_invite(p_code text)
+returns uuid language sql stable security definer set search_path = public, extensions as $$
+  select profile_id from coaches where invite_code = p_code and status <> 'removed'
+$$;
+
+-- Open time between p_from and p_to: the weekly pattern laid on the calendar
+-- in the coach's time zone (so it follows their daylight saving, if any),
+-- less time off. Week 4 also takes booked lessons out.
+create or replace function private.ac_open_windows(p_coach uuid, p_from timestamptz, p_to timestamptz)
+returns setof tstzrange language sql stable security definer set search_path = public, extensions as $$
+  with c as (
+    select m.timezone as tz from academy_members m where m.profile_id = p_coach
+  ), days as (
+    select d::date as d, c.tz
+      from c, generate_series(((p_from at time zone c.tz)::date - 1)::timestamp, ((p_to at time zone c.tz)::date + 1)::timestamp,
+                              interval '1 day') d
+  ), avail as (
+    select tstzrange((days.d + make_interval(mins => a.start_min)) at time zone days.tz,
+                     (days.d + make_interval(mins => a.end_min)) at time zone days.tz) as r
+      from days
+      join coach_availability a on a.coach_id = p_coach and a.weekday = extract(dow from days.d)
+  ), open as (
+    select (coalesce((select range_agg(r) from avail), '{}'::tstzmultirange)
+            - coalesce((select range_agg(during) from coach_time_off where coach_id = p_coach), '{}'::tstzmultirange))
+           * tstzmultirange(tstzrange(p_from, p_to)) as m
+  )
+  select unnest(m) from open
+$$;
+
+-- How a coach has done with students (spec §3.6 ranking). Until lessons and
+-- reviews exist (weeks 4 and 6) everyone has no gain figure, no reviews and a
+-- clean record; those weeks replace this function with the real numbers.
+create or replace function private.ac_coach_stats(p_coach uuid)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select jsonb_build_object('median_gain', null, 'gain_students', 0, 'reviews_avg', null, 'reviews_n', 0,
+                            'reliability', 1.0, 'lessons', 0)
+$$;
+
+-- The ranking score: 0.5 gain + 0.3 reviews + 0.1 reliability + 0.1 new-coach
+-- boost, each in 0..1. No gain figure (fewer than 3 qualifying students): its
+-- weight moves to reviews. Reviews are a Bayesian average, prior 4.2 weighted
+-- as 5 reviews. The boost fades over the first 30 days listed.
+create or replace function private.ac_coach_score(p_stats jsonb, p_listed_at timestamptz)
+returns numeric language sql stable as $$
+  with s as (
+    select ((4.2 * 5 + coalesce((p_stats ->> 'reviews_avg')::numeric, 0) * (p_stats ->> 'reviews_n')::numeric)
+            / (5 + (p_stats ->> 'reviews_n')::numeric) - 1) / 4 as review,
+           -- A median gain of +200 in 90 days or more scores the full point.
+           case when p_stats ->> 'median_gain' is not null
+                then least(greatest((p_stats ->> 'median_gain')::numeric / 200, 0), 1) end as gain,
+           (p_stats ->> 'reliability')::numeric as rel,
+           greatest(0, 1 - extract(epoch from now() - coalesce(p_listed_at, now())) / (30 * 86400)) as boost
+  )
+  select round(case when gain is null then 0.8 * review else 0.5 * gain + 0.3 * review end
+               + 0.1 * rel + 0.1 * boost::numeric, 4)
+    from s
+$$;
+
+-- A coach as search results and the storefront show them.
+create or replace function private.ac_coach_card(p_coach uuid)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select jsonb_build_object(
+    'id', c.profile_id, 'username', p.username, 'display_name', p.display_name, 'avatar_url', p.avatar_url,
+    'headline', c.headline, 'price_minor', c.price_minor, 'trial_price_minor', c.trial_price_minor,
+    'currency', c.currency, 'lesson_minutes', to_jsonb(c.lesson_minutes), 'badge', c.badge,
+    'titles', to_jsonb(c.titles), 'languages', to_jsonb(m.languages), 'country', m.country,
+    'hours_taught', c.hours_taught, 'listed_at', c.listed_at,
+    'new', c.listed_at > now() - interval '30 days',
+    'index', (select jsonb_build_object('value', i.value, 'level', i.level, 'confidence', i.confidence)
+                from ocheso_index i where i.profile_id = c.profile_id),
+    'stats', private.ac_coach_stats(c.profile_id),
+    'score', private.ac_coach_score(private.ac_coach_stats(c.profile_id), c.listed_at))
+    from coaches c
+    join profiles p on p.id = c.profile_id
+    join academy_members m on m.profile_id = c.profile_id
+   where c.profile_id = p_coach
+$$;
+
+-- The coach's own view: everything about their application, what is left,
+-- their week and their time off. Never the payout recipient code.
+create or replace function private.ac_coach_self(p_coach uuid)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select (to_jsonb(c) - 'reviewed_by')
+    || jsonb_build_object(
+         'missing', to_jsonb(private.ac_listing_missing(c.profile_id)),
+         'timezone', m.timezone,
+         'min_price_minor', ac.min_price_minor,
+         'payments_on', coalesce(ac.payments_on, false),
+         'index', (select jsonb_build_object('value', i.value, 'level', i.level, 'confidence', i.confidence)
+                     from ocheso_index i where i.profile_id = c.profile_id),
+         'availability', coalesce((select jsonb_agg(jsonb_build_object('weekday', a.weekday, 'start_min', a.start_min,
+                                                                       'end_min', a.end_min)
+                                                    order by a.weekday, a.start_min)
+                                     from coach_availability a where a.coach_id = c.profile_id), '[]'::jsonb),
+         'time_off', coalesce((select jsonb_agg(jsonb_build_object('from', lower(t.during), 'to', upper(t.during))
+                                                order by lower(t.during))
+                                 from coach_time_off t where t.coach_id = c.profile_id and upper(t.during) > now()),
+                              '[]'::jsonb),
+         'payout_account', (select jsonb_build_object('bank_name', a.bank_name, 'account_last4', a.account_last4,
+                                                      'account_name', a.account_name, 'verified', a.verified_at is not null)
+                              from coach_payout_accounts a where a.profile_id = c.profile_id))
+    from coaches c
+    join academy_members m on m.profile_id = c.profile_id
+    left join academy_countries ac on ac.code = m.country
+   where c.profile_id = p_coach
+$$;
+
+-- -----------------------------------------------------------------------------
+-- Coaches: what the coach calls
+-- -----------------------------------------------------------------------------
+create or replace function public.academy_coach()
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select private.ac_coach_self(auth.uid())
+$$;
+
+-- Start an application (a draft). Coaching is open where a country is on the
+-- switchboard; the currency is that country's.
+create or replace function public.academy_coach_start()
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me  uuid := auth.uid();
+  cur text;
+begin
+  select ac.currency into cur
+    from academy_members m left join academy_countries ac on ac.code = m.country
+   where m.profile_id = me;
+  if not found then
+    perform private.ac_fail(404, 'not_joined', 'Join Ocheso Academy first.');
+  end if;
+  if cur is null then
+    perform private.ac_fail(409, 'country_not_open', 'Coaching isn''t open in your country yet.');
+  end if;
+  insert into coaches (profile_id, currency) values (me, cur) on conflict (profile_id) do nothing;
+  return private.ac_coach_self(me);
+end $$;
+
+-- Edit the profile and prices: any of headline, bio, price_minor,
+-- trial_price_minor (null: no trial), lesson_minutes, video_link_hint.
+-- Prices are per 60 minutes and at least the country's minimum; a trial at
+-- least half of that minimum and at most half the regular price.
+create or replace function public.academy_coach_update(p jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me     uuid := auth.uid();
+  c      public.coaches;
+  k      text;
+  minp   bigint;
+  head   text;
+  newbio text;
+  price  bigint;
+  trial  bigint;
+  mins   int[];
+  hint   text;
+begin
+  select * into c from coaches where profile_id = me for update;
+  if c.profile_id is null then
+    perform private.ac_fail(404, 'not_coach', 'Start a coach application first.');
+  end if;
+  if c.status = 'removed' then
+    perform private.ac_fail(403, 'coach_removed', 'This coach profile was removed. Contact support.');
+  end if;
+  if jsonb_typeof(p) is distinct from 'object' then
+    perform private.ac_fail(400, 'invalid_body', 'Send the fields to change.');
+  end if;
+  for k in select jsonb_object_keys(p) loop
+    if k not in ('headline', 'bio', 'price_minor', 'trial_price_minor', 'lesson_minutes', 'video_link_hint') then
+      perform private.ac_fail(400, 'invalid_field', format('%s can''t be changed here.', k));
+    end if;
+  end loop;
+
+  head  := case when p ? 'headline' then nullif(btrim(p ->> 'headline'), '') else c.headline end;
+  newbio := case when p ? 'bio' then nullif(btrim(p ->> 'bio'), '') else c.bio end;
+  hint  := case when p ? 'video_link_hint' then nullif(btrim(p ->> 'video_link_hint'), '') else c.video_link_hint end;
+  price := case when p ? 'price_minor' then (p ->> 'price_minor')::bigint else c.price_minor end;
+  trial := case when p ? 'trial_price_minor' then (p ->> 'trial_price_minor')::bigint else c.trial_price_minor end;
+  if p ? 'lesson_minutes' then
+    if jsonb_typeof(p -> 'lesson_minutes') <> 'array' then
+      perform private.ac_fail(400, 'invalid_lesson_minutes', 'Choose lesson lengths: 30, 45, 60 or 90 minutes.');
+    end if;
+    select array_agg(distinct x::int order by x::int) into mins from jsonb_array_elements_text(p -> 'lesson_minutes') x;
+    if mins is null or not mins <@ array[30, 45, 60, 90] then
+      perform private.ac_fail(400, 'invalid_lesson_minutes', 'Choose lesson lengths: 30, 45, 60 or 90 minutes.');
+    end if;
+  else
+    mins := c.lesson_minutes;
+  end if;
+
+  if char_length(head) > 90 then
+    perform private.ac_fail(400, 'headline_too_long', 'Keep the headline to 90 characters.');
+  end if;
+  if char_length(newbio) > 1200 then
+    perform private.ac_fail(400, 'bio_too_long', 'Keep the bio to 1,200 characters.');
+  end if;
+  if char_length(hint) > 60 then
+    perform private.ac_fail(400, 'invalid_field', 'Keep the video call note short, e.g. "Google Meet".');
+  end if;
+
+  select ac.min_price_minor into minp
+    from academy_members m join academy_countries ac on ac.code = m.country where m.profile_id = me;
+  if price is not null and (price <= 0 or price < coalesce(minp, 1)) then
+    perform private.ac_fail(400, 'below_min_price',
+      format('The lowest price here is %s %s an hour.', to_char(coalesce(minp, 1) / 100.0, 'FM999,999,990'), c.currency));
+  end if;
+  if trial is not null then
+    if trial <= 0 or trial * 2 < coalesce(minp, 1) then
+      perform private.ac_fail(400, 'below_min_price',
+        format('A trial costs at least %s %s an hour.', to_char(coalesce(minp, 2) / 200.0, 'FM999,999,990'), c.currency));
+    end if;
+    if price is null or trial * 2 > price then
+      perform private.ac_fail(400, 'trial_too_high', 'A trial lesson is at least half off your regular price.');
+    end if;
+  end if;
+
+  update coaches
+     set headline = head, bio = newbio, price_minor = price, trial_price_minor = trial,
+         lesson_minutes = mins, video_link_hint = hint
+   where profile_id = me;
+  return private.ac_coach_self(me);
+end $$;
+
+-- Replace the weekly pattern: [{weekday, start_min, end_min}], in the coach's
+-- time zone, on a 15-minute grid, no overlaps within a day.
+create or replace function public.academy_coach_set_availability(p_slots jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me uuid := auth.uid();
+  s  jsonb;
+  bad boolean;
+begin
+  if not exists (select 1 from coaches where profile_id = me and status <> 'removed') then
+    perform private.ac_fail(404, 'not_coach', 'Start a coach application first.');
+  end if;
+  if jsonb_typeof(p_slots) is distinct from 'array' or jsonb_array_length(p_slots) > 60 then
+    perform private.ac_fail(400, 'invalid_availability', 'Send your week as a list of times.');
+  end if;
+  for s in select * from jsonb_array_elements(p_slots) loop
+    if jsonb_typeof(s -> 'weekday') <> 'number' or jsonb_typeof(s -> 'start_min') <> 'number'
+       or jsonb_typeof(s -> 'end_min') <> 'number'
+       or (s ->> 'weekday')::int not between 0 and 6
+       or (s ->> 'start_min')::int not between 0 and 1425 or (s ->> 'end_min')::int not between 15 and 1440
+       or (s ->> 'start_min')::int % 15 <> 0 or (s ->> 'end_min')::int % 15 <> 0
+       or (s ->> 'start_min')::int >= (s ->> 'end_min')::int then
+      perform private.ac_fail(400, 'invalid_availability', 'Each time needs a day, a start and a later end, in quarter hours.');
+    end if;
+  end loop;
+  select exists (
+    select 1
+      from jsonb_array_elements(p_slots) with ordinality a(v, i)
+      join jsonb_array_elements(p_slots) with ordinality b(v, j) on a.i < b.j
+     where (a.v ->> 'weekday')::int = (b.v ->> 'weekday')::int
+       and (a.v ->> 'start_min')::int < (b.v ->> 'end_min')::int
+       and (b.v ->> 'start_min')::int < (a.v ->> 'end_min')::int) into bad;
+  if bad then
+    perform private.ac_fail(400, 'availability_overlap', 'Two of those times overlap on the same day.');
+  end if;
+
+  delete from coach_availability where coach_id = me;
+  insert into coach_availability (coach_id, weekday, start_min, end_min)
+  select me, (v ->> 'weekday')::smallint, (v ->> 'start_min')::int, (v ->> 'end_min')::int
+    from jsonb_array_elements(p_slots) v;
+  return private.ac_coach_self(me);
+end $$;
+
+-- Add (p_on) or remove time off. Up to a year ahead.
+create or replace function public.academy_coach_time_off(p_from timestamptz, p_to timestamptz, p_on boolean default true)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me uuid := auth.uid();
+begin
+  if not exists (select 1 from coaches where profile_id = me and status <> 'removed') then
+    perform private.ac_fail(404, 'not_coach', 'Start a coach application first.');
+  end if;
+  if p_on then
+    if p_from is null or p_to is null or p_to <= p_from or p_to > now() + interval '366 days'
+       or p_to - p_from > interval '120 days' then
+      perform private.ac_fail(400, 'invalid_time_off', 'Time off needs a start and a later end, within the next year.');
+    end if;
+    if (select count(*) from coach_time_off where coach_id = me and upper(during) > now()) >= 50 then
+      perform private.ac_fail(409, 'too_much_time_off', 'Remove some old time off first.');
+    end if;
+    insert into coach_time_off (coach_id, during) values (me, tstzrange(p_from, p_to)) on conflict do nothing;
+  else
+    delete from coach_time_off where coach_id = me and during = tstzrange(p_from, p_to);
+  end if;
+  return private.ac_coach_self(me);
+end $$;
+
+-- Submit for review. The ID and the sample are needed unless already
+-- approved (a resubmission after one of them was refused sends only that).
+-- Paths must be the coach's own uploads in academy-private.
+create or replace function public.academy_coach_submit(p_id_path text default null, p_sample_path text default null,
+                                                       p_sample_url text default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me  uuid := auth.uid();
+  c   public.coaches;
+begin
+  select * into c from coaches where profile_id = me for update;
+  if c.profile_id is null then
+    perform private.ac_fail(404, 'not_coach', 'Start a coach application first.');
+  end if;
+  if c.status <> 'draft' then
+    perform private.ac_fail(409, 'already_submitted', 'Your application has already been sent.');
+  end if;
+  perform private.throttle('ac-coach-submit:' || me::text, 10, 86400);
+  if c.headline is null or c.bio is null or c.price_minor is null then
+    perform private.ac_fail(400, 'profile_incomplete', 'Add a headline, a short bio and your price first.');
+  end if;
+
+  if c.id_check <> 'passed' then
+    if p_id_path is null and c.id_check = 'submitted' then
+      p_id_path := c.id_document_path;
+    end if;
+    if p_id_path is null or p_id_path !~ ('^' || me::text || '/id/[A-Za-z0-9._-]{1,120}$')
+       or not private.ac_upload_exists(p_id_path) then
+      perform private.ac_fail(400, 'id_required', 'Upload a photo of your ID document.');
+    end if;
+  end if;
+  if c.sample_check <> 'approved' then
+    if p_sample_path is null and p_sample_url is null and c.sample_check = 'submitted' then
+      p_sample_path := c.sample_video_path;
+      p_sample_url := c.sample_url;
+    end if;
+    if p_sample_path is not null then
+      if p_sample_path !~ ('^' || me::text || '/sample/[A-Za-z0-9._-]{1,120}$') or not private.ac_upload_exists(p_sample_path) then
+        perform private.ac_fail(400, 'sample_required', 'Upload your sample lesson, or give a link to it.');
+      end if;
+    elsif p_sample_url is null or p_sample_url !~ '^https://\S{4,250}$' then
+      perform private.ac_fail(400, 'sample_required', 'Upload your sample lesson, or give a link to it.');
+    end if;
+  end if;
+
+  update coaches
+     set status = case when id_check = 'passed' then 'sample_review'::public.academy_coach_status
+                       else 'submitted'::public.academy_coach_status end,
+         id_document_path = case when id_check = 'passed' then id_document_path else p_id_path end,
+         id_check = case when id_check = 'passed' then 'passed' else 'submitted' end,
+         sample_video_path = case when sample_check = 'approved' then sample_video_path
+                                  else case when p_sample_path is not null then p_sample_path end end,
+         sample_url = case when sample_check = 'approved' then sample_url
+                           else case when p_sample_path is null then p_sample_url end end,
+         sample_check = case when sample_check = 'approved' then 'approved' else 'submitted' end,
+         submitted_at = now(), review_note = null
+   where profile_id = me;
+  return private.ac_coach_self(me);
+end $$;
+
+-- A listed coach takes a break (p_paused), or comes back from one they took.
+-- Coming back needs the listing bar to hold still.
+create or replace function public.academy_coach_pause(p_paused boolean)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me uuid := auth.uid();
+  c  public.coaches;
+  missing text[];
+begin
+  select * into c from coaches where profile_id = me for update;
+  if c.profile_id is null then
+    perform private.ac_fail(404, 'not_coach', 'Start a coach application first.');
+  end if;
+  if p_paused then
+    if c.status <> 'listed' then
+      perform private.ac_fail(409, 'not_listed', 'Only a listed profile can be paused.');
+    end if;
+    update coaches set status = 'paused', paused_by = 'coach' where profile_id = me;
+  else
+    if c.status <> 'paused' or c.paused_by is distinct from 'coach' then
+      perform private.ac_fail(409, 'not_paused_by_you', 'Our team paused this profile. Contact support to come back.');
+    end if;
+    missing := private.ac_listing_missing(me);
+    if cardinality(missing) > 0 then
+      perform private.ac_fail(409, 'listing_requirements',
+        'Your profile can''t go back up yet: ' || array_to_string(missing, ', ') || '.');
+    end if;
+    update coaches set status = 'listed', paused_by = null where profile_id = me;
+  end if;
+  return private.ac_coach_self(me);
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- Coaches: what reviewers call
+-- -----------------------------------------------------------------------------
+create or replace function private.ac_coach_review_row(p_coach uuid)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select (to_jsonb(c) - 'reviewed_by')
+    || jsonb_build_object(
+         'missing', to_jsonb(private.ac_listing_missing(c.profile_id)),
+         'member', jsonb_build_object('id', p.id, 'username', p.username, 'display_name', p.display_name,
+                                      'country', m.country, 'birth_year', m.birth_year, 'languages', to_jsonb(m.languages)),
+         'index', (select to_jsonb(i) - 'profile_id' from ocheso_index i where i.profile_id = c.profile_id),
+         'links', coalesce((select jsonb_agg(jsonb_build_object('system', l.system, 'external_id', l.external_id,
+                                                                'status', l.status, 'ratings', l.ratings, 'title', l.title)
+                                             order by l.system)
+                              from linked_ratings l where l.profile_id = c.profile_id), '[]'::jsonb),
+         'fide', (select to_jsonb(f) from linked_ratings l join private.fide_players f on f.fide_id::text = l.external_id
+                   where l.profile_id = c.profile_id and l.system = 'fide'),
+         'payout_account', (select jsonb_build_object('bank_name', a.bank_name, 'account_last4', a.account_last4,
+                                                      'account_name', a.account_name, 'verified', a.verified_at is not null)
+                              from coach_payout_accounts a where a.profile_id = c.profile_id))
+    from coaches c
+    join profiles p on p.id = c.profile_id
+    join academy_members m on m.profile_id = c.profile_id
+   where c.profile_id = p_coach
+$$;
+
+-- The coach queue: applications in one status, oldest first, filtered to the
+-- countries the reviewer serves.
+create or replace function public.academy_coach_queue(p_status text default 'submitted')
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not exists (select 1 from academy_staff where user_id = auth.uid() and role in ('reviewer', 'admin')) then
+    perform private.ac_fail(403, 'staff_only', 'Only academy reviewers can see this.');
+  end if;
+  if p_status not in ('draft', 'submitted', 'sample_review', 'listed', 'paused', 'removed') then
+    perform private.ac_fail(400, 'invalid_status', 'No such coach status.');
+  end if;
+  return coalesce((select jsonb_agg(private.ac_coach_review_row(c.profile_id) order by c.submitted_at nulls last, c.created_at)
+    from coaches c
+    join academy_members m on m.profile_id = c.profile_id
+   where c.status = p_status::public.academy_coach_status
+     and (private.academy_is('reviewer', m.country) or private.academy_is('admin', m.country))), '[]'::jsonb);
+end $$;
+
+-- Staff on a coach of their country, never themselves.
+create or replace function private.ac_coach_for_staff(p_coach uuid)
+returns public.coaches language plpgsql security definer set search_path = public, extensions as $$
+declare
+  c   public.coaches;
+  cty text;
+begin
+  select * into c from coaches where profile_id = p_coach for update;
+  if c.profile_id is null then
+    perform private.ac_fail(404, 'not_found', 'No such coach.');
+  end if;
+  select country into cty from academy_members where profile_id = p_coach;
+  if not (private.academy_is('reviewer', cty) or private.academy_is('admin', cty)) then
+    perform private.ac_fail(403, 'staff_only', 'Only academy reviewers for this country can decide this.');
+  end if;
+  if p_coach = auth.uid() then
+    perform private.ac_fail(403, 'own_claim', 'Someone else has to review your own application.');
+  end if;
+  return c;
+end $$;
+
+-- Decide the ID check and/or the sample. A refusal needs a note (the coach
+-- reads it) and sends the application back to draft.
+create or replace function public.academy_review_coach(p_coach uuid, p_id_ok boolean default null,
+                                                       p_sample_ok boolean default null, p_note text default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  c   public.coaches := private.ac_coach_for_staff(p_coach);
+  idc text;
+  smp text;
+  nxt public.academy_coach_status;
+begin
+  if c.status not in ('submitted', 'sample_review') then
+    perform private.ac_fail(409, 'not_in_review', 'That application isn''t waiting for a review.');
+  end if;
+  if p_id_ok is null and p_sample_ok is null then
+    perform private.ac_fail(400, 'nothing_decided', 'Decide the ID, the sample, or both.');
+  end if;
+  if (p_id_ok is false or p_sample_ok is false) and coalesce(btrim(p_note), '') = '' then
+    perform private.ac_fail(400, 'note_required', 'Say what the coach should fix.');
+  end if;
+  if p_id_ok is not null and c.id_check <> 'submitted' then
+    perform private.ac_fail(409, 'not_in_review', 'The ID has already been decided.');
+  end if;
+  if p_sample_ok is not null and c.sample_check <> 'submitted' then
+    perform private.ac_fail(409, 'not_in_review', 'The sample has already been decided.');
+  end if;
+  idc := case when p_id_ok is null then c.id_check when p_id_ok then 'passed' else 'failed' end;
+  smp := case when p_sample_ok is null then c.sample_check when p_sample_ok then 'approved' else 'rejected' end;
+  nxt := case when idc = 'failed' or smp = 'rejected' then 'draft'
+              when idc = 'passed' then 'sample_review'
+              else 'submitted' end;
+  update coaches
+     set id_check = idc, sample_check = smp, status = nxt, reviewed_by = auth.uid(), reviewed_at = now(),
+         review_note = nullif(btrim(p_note), '')
+   where profile_id = p_coach;
+  perform private.ac_audit('coach.review', 'coach', p_coach::text,
+                           jsonb_build_object('status', c.status, 'id_check', c.id_check, 'sample_check', c.sample_check),
+                           jsonb_build_object('status', nxt, 'id_check', idc, 'sample_check', smp, 'note', p_note));
+  return private.ac_coach_review_row(p_coach);
+end $$;
+
+-- List a coach: only when the listing bar holds, each gap named.
+create or replace function public.academy_list_coach(p_coach uuid)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  c       public.coaches := private.ac_coach_for_staff(p_coach);
+  missing text[];
+begin
+  if c.status not in ('sample_review', 'paused') then
+    perform private.ac_fail(409, 'not_in_review', 'Only a reviewed or paused coach can be listed.');
+  end if;
+  missing := private.ac_listing_missing(p_coach);
+  if cardinality(missing) > 0 then
+    perform private.ac_fail(409, 'listing_requirements', 'Not yet: ' || array_to_string(missing, ', ') || '.');
+  end if;
+  perform private.ac_coach_refresh(p_coach);
+  update coaches set status = 'listed', listed_at = coalesce(listed_at, now()), paused_by = null
+   where profile_id = p_coach;
+  update academy_members set roles = array(select distinct r from unnest(roles || 'coach'::text) r order by r)
+   where profile_id = p_coach and not 'coach' = any (roles);
+  perform private.ac_audit('coach.list', 'coach', p_coach::text, jsonb_build_object('status', c.status),
+                           jsonb_build_object('status', 'listed'));
+  return private.ac_coach_review_row(p_coach);
+end $$;
+
+-- Pause or remove a coach. Removing is final and takes the coach role away.
+create or replace function public.academy_coach_set_status(p_coach uuid, p_status text, p_note text)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  c public.coaches := private.ac_coach_for_staff(p_coach);
+begin
+  if p_status not in ('paused', 'removed') then
+    perform private.ac_fail(400, 'invalid_status', 'A coach can be paused or removed here; list them to bring them back.');
+  end if;
+  if coalesce(btrim(p_note), '') = '' then
+    perform private.ac_fail(400, 'note_required', 'Say why.');
+  end if;
+  if c.status = 'removed' then
+    perform private.ac_fail(409, 'coach_removed', 'That coach was already removed.');
+  end if;
+  if p_status = 'paused' and c.status <> 'listed' then
+    perform private.ac_fail(409, 'not_listed', 'Only a listed coach can be paused.');
+  end if;
+  update coaches
+     set status = p_status::public.academy_coach_status, paused_by = case when p_status = 'paused' then 'staff' end,
+         review_note = btrim(p_note), reviewed_by = auth.uid(), reviewed_at = now()
+   where profile_id = p_coach;
+  if p_status = 'removed' then
+    update academy_members set roles = array_remove(roles, 'coach') where profile_id = p_coach;
+  end if;
+  perform private.ac_audit('coach.' || p_status, 'coach', p_coach::text, jsonb_build_object('status', c.status),
+                           jsonb_build_object('status', p_status, 'note', p_note));
+  return private.ac_coach_review_row(p_coach);
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- Coaches: what anyone can read
+-- -----------------------------------------------------------------------------
+
+-- Search (spec §3.6), best first. Filters, all optional:
+--   q          words in the name, username or headline
+--   language   a language code
+--   country    the coach's country
+--   max_price  per 60 minutes, minor units
+--   level_min, level_max   the coach's level
+--   badge      'verified'
+--   trial      true: offers a trial
+--   tz + part  open time in the next week in the searcher's time zone:
+--              part 'morning' (6-12), 'afternoon' (12-17), 'evening' (17-22);
+--              days 'weekdays' or 'weekend'
+--   limit (max 50), offset
+create or replace function public.coach_search(p_filters jsonb default '{}'::jsonb)
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+declare
+  f     jsonb := coalesce(p_filters, '{}'::jsonb);
+  tz    text := f ->> 'tz';
+  part  text := f ->> 'part';
+  dys   text := f ->> 'days';
+  h1    int;
+  h2    int;
+  lim   int := least(greatest(coalesce((f ->> 'limit')::int, 20), 1), 50);
+  off   int := greatest(coalesce((f ->> 'offset')::int, 0), 0);
+  q     text := nullif(lower(btrim(f ->> 'q')), '');
+begin
+  if tz is not null and not exists (select 1 from pg_timezone_names where name = tz) then
+    perform private.ac_fail(400, 'invalid_timezone', 'That isn''t a time zone we know.');
+  end if;
+  if part is not null then
+    h1 := case part when 'morning' then 6 when 'afternoon' then 12 when 'evening' then 17 end;
+    h2 := case part when 'morning' then 12 when 'afternoon' then 17 when 'evening' then 22 end;
+    if h1 is null then
+      perform private.ac_fail(400, 'invalid_filter', 'Times are morning, afternoon or evening.');
+    end if;
+  end if;
+  if dys is not null and dys not in ('weekdays', 'weekend') then
+    perform private.ac_fail(400, 'invalid_filter', 'Days are weekdays or weekend.');
+  end if;
+  if (part is not null or dys is not null) and tz is null then
+    tz := 'UTC';
+  end if;
+
+  return jsonb_build_object('coaches', coalesce((
+    select jsonb_agg(card order by (card ->> 'score')::numeric desc, card ->> 'username')
+      from (select card from (
+        select private.ac_coach_card(c.profile_id) as card
+          from coaches c
+          join profiles p on p.id = c.profile_id
+          join academy_members m on m.profile_id = c.profile_id
+          left join ocheso_index i on i.profile_id = c.profile_id
+         where c.status = 'listed'
+           and (q is null or position(q in lower(coalesce(p.display_name, '') || ' ' || coalesce(p.username, '') || ' '
+                                                  || coalesce(c.headline, ''))) > 0)
+           and (f ->> 'language' is null or (f ->> 'language') = any (m.languages))
+           and (f ->> 'country' is null or m.country = upper(f ->> 'country'))
+           and (f ->> 'max_price' is null or c.price_minor <= (f ->> 'max_price')::bigint)
+           and (f ->> 'level_min' is null or i.level >= (f ->> 'level_min')::int)
+           and (f ->> 'level_max' is null or i.level <= (f ->> 'level_max')::int)
+           and (f ->> 'badge' is null or c.badge = f ->> 'badge')
+           and (coalesce((f ->> 'trial')::boolean, false) = false or c.trial_price_minor is not null)
+           and (tz is null or exists (
+                 select 1
+                   from generate_series(0, 7) k
+                   cross join lateral (select (now() at time zone tz)::date + k as d) dd
+                   cross join lateral private.ac_open_windows(c.profile_id, now() + interval '12 hours',
+                                                              now() + interval '8 days') w
+                  where (dys is null or (dys = 'weekend') = (extract(dow from dd.d) in (0, 6)))
+                    and w && tstzrange((dd.d + make_interval(hours => coalesce(h1, 0))) at time zone tz,
+                                       (dd.d + make_interval(hours => coalesce(h2, 24))) at time zone tz)))
+      ) found
+     order by (card ->> 'score')::numeric desc, card ->> 'username'
+     limit lim offset off) page), '[]'::jsonb));
+end $$;
+
+-- A coach's storefront: the card, the bio, and open time for the next 14
+-- days (from 12 hours ahead, the booking notice). Listed coaches only - and
+-- the coach themselves, previewing.
+create or replace function public.academy_coach_page(p_username text)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select private.ac_coach_card(c.profile_id)
+    || jsonb_build_object(
+         'status', c.status,
+         'bio', c.bio,
+         'video_link_hint', c.video_link_hint,
+         'timezone', m.timezone,
+         'payments_on', coalesce(ac.payments_on, false),
+         'country_name', ac.name,
+         'windows', coalesce((select jsonb_agg(jsonb_build_object('from', lower(w), 'to', upper(w)) order by lower(w))
+                                from private.ac_open_windows(c.profile_id, now() + interval '12 hours',
+                                                             now() + interval '14 days') w
+                               where upper(w) - lower(w) >= interval '30 minutes'), '[]'::jsonb))
+    from coaches c
+    join profiles p on p.id = c.profile_id
+    join academy_members m on m.profile_id = c.profile_id
+    left join academy_countries ac on ac.code = m.country
+   where p.username = lower(p_username)
+     and (c.status = 'listed' or c.profile_id = auth.uid())
+$$;
+
+-- An invite link's coach, for the page the link opens.
+create or replace function public.academy_invite(p_code text)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select jsonb_build_object('username', p.username, 'display_name', p.display_name, 'listed', c.status = 'listed')
+    from coaches c join profiles p on p.id = c.profile_id
+   where c.invite_code = upper(p_code) and c.status <> 'removed'
+$$;
+
+revoke all on function private.ac_upload_exists(text) from public, anon, authenticated;
+revoke all on function private.ac_listing_missing(uuid) from public, anon, authenticated;
+revoke all on function private.ac_coach_refresh(uuid) from public, anon, authenticated;
+revoke all on function private.ac_coach_refresh_trigger() from public, anon, authenticated;
+revoke all on function private.ac_coach_by_invite(text) from public, anon, authenticated;
+revoke all on function private.ac_open_windows(uuid, timestamptz, timestamptz) from public, anon, authenticated;
+revoke all on function private.ac_coach_stats(uuid) from public, anon, authenticated;
+revoke all on function private.ac_coach_score(jsonb, timestamptz) from public, anon, authenticated;
+revoke all on function private.ac_coach_card(uuid) from public, anon, authenticated;
+revoke all on function private.ac_coach_self(uuid) from public, anon, authenticated;
+revoke all on function private.ac_coach_review_row(uuid) from public, anon, authenticated;
+revoke all on function private.ac_coach_for_staff(uuid) from public, anon, authenticated;
+revoke all on function public.academy_coach() from public, anon;
+revoke all on function public.academy_coach_start() from public, anon;
+revoke all on function public.academy_coach_update(jsonb) from public, anon;
+revoke all on function public.academy_coach_set_availability(jsonb) from public, anon;
+revoke all on function public.academy_coach_time_off(timestamptz, timestamptz, boolean) from public, anon;
+revoke all on function public.academy_coach_submit(text, text, text) from public, anon;
+revoke all on function public.academy_coach_pause(boolean) from public, anon;
+revoke all on function public.academy_coach_queue(text) from public, anon;
+revoke all on function public.academy_review_coach(uuid, boolean, boolean, text) from public, anon;
+revoke all on function public.academy_list_coach(uuid) from public, anon;
+revoke all on function public.academy_coach_set_status(uuid, text, text) from public, anon;
+revoke all on function public.coach_search(jsonb) from public;
+revoke all on function public.academy_coach_page(text) from public;
+revoke all on function public.academy_invite(text) from public;
+
+grant execute on function public.academy_coach() to authenticated;
+grant execute on function public.academy_coach_start() to authenticated;
+grant execute on function public.academy_coach_update(jsonb) to authenticated;
+grant execute on function public.academy_coach_set_availability(jsonb) to authenticated;
+grant execute on function public.academy_coach_time_off(timestamptz, timestamptz, boolean) to authenticated;
+grant execute on function public.academy_coach_submit(text, text, text) to authenticated;
+grant execute on function public.academy_coach_pause(boolean) to authenticated;
+grant execute on function public.academy_coach_queue(text) to authenticated;
+grant execute on function public.academy_review_coach(uuid, boolean, boolean, text) to authenticated;
+grant execute on function public.academy_list_coach(uuid) to authenticated;
+grant execute on function public.academy_coach_set_status(uuid, text, text) to authenticated;
+grant execute on function public.coach_search(jsonb) to anon, authenticated;
+grant execute on function public.academy_coach_page(text) to anon, authenticated;
+grant execute on function public.academy_invite(text) to anon, authenticated;
 
 -- =============================================================================
 -- The dispatcher (spec §4.3)

@@ -131,7 +131,10 @@ ANON_CALLABLE = {"get_roster", "get_tournament", "get_results", "server_now",
                  "embed_call", "org_call", "system_call",
                  # db/academy.sql: a member's public profile (visibility applied)
                  # and the academy's signed dispatcher (db/test/test_academy.py).
-                 "academy_profile", "academy_call"}
+                 "academy_profile", "academy_call",
+                 # db/academy.sql week 3: coach search, a listed coach's
+                 # storefront, and the coach behind an invite link.
+                 "coach_search", "academy_coach_page", "academy_invite"}
 check(
     "no public function an anonymous visitor can call except the read paths",
     set(value("select string_agg(p.proname, ',' order by p.proname) from pg_proc p "

@@ -454,4 +454,183 @@ allowed("idle time widens the deviation before the next game",
 check("the idle player's RD was widened before the game counted", rd_before != value(
     f"select rd from ocheso_ratings where profile_id = '{B2}' and pool = 'rapid'"))
 
+
+# =============================================================================
+# Week 3: coaches
+# =============================================================================
+def coach_field(field: str, who: str = ADULT) -> str:
+    return value(f"select private.ac_coach_self('{who}') ->> '{field}'")
+
+
+denied("someone not in the academy can't apply to coach", "select academy_coach_start()", STRANGER, "not_joined")
+allowed("a member starts an application in their country's currency",
+        "select (academy_coach_start() ->> 'status') || ':' || (academy_coach_start() ->> 'currency')", ADULT,
+        "draft:NGN")
+allowed("starting again changes nothing", "select academy_coach_start() ->> 'status'", ADULT, "draft")
+denied("below Nigeria's minimum (₦5,000 an hour) is refused",
+       "select academy_coach_update('{\"price_minor\": 400000}')", ADULT, "below_min_price")
+denied("a trial must be at least half off",
+       "select academy_coach_update('{\"price_minor\": 800000, \"trial_price_minor\": 500000}')", ADULT, "trial_too_high")
+denied("a trial below half the minimum is refused",
+       "select academy_coach_update('{\"price_minor\": 800000, \"trial_price_minor\": 200000}')", ADULT, "below_min_price")
+denied("the status isn't the coach's to set", "select academy_coach_update('{\"status\": \"listed\"}')", ADULT,
+       "invalid_field")
+allowed("the coach sets a profile and prices",
+        "select academy_coach_update('{\"headline\": \"FIDE-rated coach for improving adults\", \"bio\": \"Ten years "
+        "of teaching in Lagos.\", \"price_minor\": 800000, \"trial_price_minor\": 300000, \"lesson_minutes\": [60, 30, 60]}')"
+        " ->> 'lesson_minutes'", ADULT, "[30, 60]")
+denied("nobody writes the coaches table directly",
+       f"update coaches set status = 'listed', badge = 'verified' where profile_id = '{ADULT}'", ADULT)
+denied("availability must not overlap within a day",
+       "select academy_coach_set_availability('[{\"weekday\":1,\"start_min\":540,\"end_min\":720},"
+       "{\"weekday\":1,\"start_min\":690,\"end_min\":810}]')", ADULT, "availability_overlap")
+denied("availability is on a 15-minute grid",
+       "select academy_coach_set_availability('[{\"weekday\":1,\"start_min\":541,\"end_min\":720}]')", ADULT,
+       "invalid_availability")
+week = ",".join(f'{{"weekday":{d},"start_min":540,"end_min":720}}' for d in range(1, 6)) \
+    + ',{"weekday":6,"start_min":840,"end_min":1080}'
+allowed("weekday mornings and Saturday afternoon",
+        f"select jsonb_array_length(academy_coach_set_availability('[{week}]') -> 'availability')", ADULT, "6")
+tomorrow = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)).date()
+off_from, off_to = f"{tomorrow}T00:00:00+01", f"{tomorrow + dt.timedelta(days=1)}T00:00:00+01"
+allowed("a day off tomorrow",
+        f"select jsonb_array_length(academy_coach_time_off('{off_from}', '{off_to}') -> 'time_off')", ADULT, "1")
+denied("time off can't end before it starts", f"select academy_coach_time_off('{off_to}', '{off_from}')", ADULT,
+       "invalid_time_off")
+
+# Uploads: the private bucket, each person in their own folder.
+allowed("a member uploads their ID into their own folder",
+        f"insert into storage.objects (bucket_id, name) values ('academy-private', '{ADULT}/id/passport.jpg')", ADULT)
+denied("nobody uploads into someone else's folder",
+       f"insert into storage.objects (bucket_id, name) values ('academy-private', '{ADULT}/id/fake.jpg')", EDGE)
+denied("only id/ and sample/ folders",
+       f"insert into storage.objects (bucket_id, name) values ('academy-private', '{EDGE}/other/x.jpg')", EDGE)
+allowed("another member can't see the ID",
+        f"select count(*) from storage.objects where name like '{ADULT}/%'", EDGE, "0")
+allowed("a reviewer for the coach's country can",
+        f"select count(*) from storage.objects where name like '{ADULT}/%'", ADMIN2, "1")
+allowed("support for another country can't",
+        f"select count(*) from storage.objects where name like '{ADULT}/%'", SUPPORT_GH, "0")
+
+denied("submitting without an ID is refused", "select academy_coach_submit(null, null, 'https://youtu.be/abc')",
+       ADULT, "id_required")
+denied("a file that was never uploaded is refused",
+       f"select academy_coach_submit('{ADULT}/id/missing.jpg', null, 'https://youtu.be/abc')", ADULT, "id_required")
+denied("someone else's upload can't be named",
+       f"select academy_coach_submit('{ADULT}/id/passport.jpg', null, 'https://youtu.be/abc')", EDGE, "not_coach")
+denied("a sample is needed", f"select academy_coach_submit('{ADULT}/id/passport.jpg', null, null)", ADULT,
+       "sample_required")
+allowed("the coach submits an ID and a sample link",
+        f"select academy_coach_submit('{ADULT}/id/passport.jpg', null, 'https://youtu.be/abc') ->> 'status'",
+        ADULT, "submitted")
+denied("submitting twice is refused", "select academy_coach_submit(null, null, 'https://youtu.be/abc')", ADULT,
+       "already_submitted")
+
+denied("members can't see the coach queue", "select academy_coach_queue('submitted')", EDGE, "staff_only")
+denied("support can't either", "select academy_coach_queue('submitted')", SUPPORT_NG, "staff_only")
+allowed("the Nigeria reviewer sees the application with the Index beside it",
+        "select (academy_coach_queue('submitted') -> 0 -> 'member' ->> 'id') || ':' "
+        "|| (academy_coach_queue('submitted') -> 0 -> 'index' ->> 'confidence')", ADMIN2, f"{ADULT}:high")
+denied("a reviewer for another country can't decide it", f"select academy_review_coach('{ADULT}', true)",
+       SUPPORT_GH, "staff_only")
+denied("a refusal needs a note", f"select academy_review_coach('{ADULT}', true, false)", ADMIN2, "note_required")
+allowed("ID passed, sample refused: back to draft with the note",
+        f"select academy_review_coach('{ADULT}', true, false, 'The video has no sound.') ->> 'status'", ADMIN2,
+        "draft")
+allowed("the coach reads the note", "select academy_coach() ->> 'review_note'", ADULT, "The video has no sound.")
+allowed("the resubmission sends only the sample; the ID stays passed",
+        "select (r ->> 'status') || ':' || (r ->> 'id_check') "
+        "from academy_coach_submit(null, null, 'https://youtu.be/xyz') r", ADULT, "sample_review:passed")
+allowed("the sample is approved",
+        f"select academy_review_coach('{ADULT}', null, true) ->> 'sample_check'", ADMIN2, "approved")
+allowed("what is left: a payout account, and payouts in Nigeria",
+        "select academy_coach() -> 'missing'", ADULT, '["payout_account", "payouts_off"]')
+denied("listing is refused while anything is missing", f"select academy_list_coach('{ADULT}')", ADMIN2,
+       "listing_requirements")
+value(f"insert into coach_payout_accounts (profile_id, bank_code, bank_name, account_last4, account_name, "
+      f"recipient_code, verified_at) values ('{ADULT}', '058', 'GTBank', '4321', 'ADAEZE OKAFOR', 'RCP_secret', now())")
+denied("the coach never reads the payout recipient code",
+       f"select recipient_code from coach_payout_accounts where profile_id = '{ADULT}'", ADULT)
+allowed("the coach sees the masked account", "select academy_coach() -> 'payout_account' ->> 'account_last4'",
+        ADULT, "4321")
+denied("still refused: payouts are off in Nigeria", f"select academy_list_coach('{ADULT}')", ADMIN2, "payouts_off")
+value("update academy_countries set payouts_on = true where code = 'NG'")
+allowed("the reviewer lists the coach",
+        f"select (r ->> 'status') || ':' || (r ->> 'badge') from academy_list_coach('{ADULT}') r", ADMIN2,
+        "listed:verified")
+allowed("a verified FIDE rating gave the badge", "select academy_coach() ->> 'badge'", ADULT, "verified")
+allowed("the member now has the coach role", f"select 'coach' = any(roles) from academy_members "
+        f"where profile_id = '{ADULT}'", ADULT, "t")
+allowed("review and listing are in the audit log",
+        f"select count(*) from private.academy_audit where subject_id = '{ADULT}' and action like 'coach.%'",
+        None, "3")
+
+# Search and the storefront, as an anonymous visitor.
+def search(filters: str) -> str:
+    return f"select jsonb_array_length(coach_search('{filters}') -> 'coaches')"
+
+
+allowed("search finds the listed coach", search("{}"), ANON, "1")
+allowed("by language", search('{"language": "en"}'), ANON, "1")
+allowed("a language they don't teach in", search('{"language": "fr"}'), ANON, "0")
+allowed("under their price", search('{"max_price": 500000}'), ANON, "0")
+allowed("by level", search('{"level_min": 9}'), ANON, "0")
+allowed("offers a trial", search('{"trial": true}'), ANON, "1")
+allowed("weekday mornings in Lagos", search('{"tz": "Africa/Lagos", "part": "morning", "days": "weekdays"}'),
+        ANON, "1")
+allowed("weekday evenings: none", search('{"tz": "Africa/Lagos", "part": "evening", "days": "weekdays"}'), ANON, "0")
+allowed("evenings any day: Saturday until 6 pm", search('{"tz": "Africa/Lagos", "part": "evening"}'), ANON, "1")
+allowed("by name", search('{"q": "adaeze"}'), ANON, "1")
+denied("a nonsense time zone is refused", search('{"tz": "Mars/Base"}'), ANON, "invalid_timezone")
+
+username = value(f"select username from profiles where id = '{ADULT}'")
+page = json.loads(allowed("the storefront is public", f"select academy_coach_page('{username}')", ANON) or "{}")
+check("the storefront shows the price, the trial and the bio, never the ID or payout",
+      page.get("price_minor") == 800000 and page.get("trial_price_minor") == 300000 and page.get("bio")
+      and "id_document_path" not in page and "payout_account" not in page, json.dumps(page)[:300])
+coach_tz = coach_field("timezone")
+allowed("open time starts 12 hours ahead, inside the weekly pattern in the coach's zone, never on the day off",
+        f"select bool_and(lower(w) >= now() + interval '12 hours'"
+        f"  and (lower(w) at time zone '{coach_tz}')::time >= '09:00'"
+        f"  and (upper(w) at time zone '{coach_tz}')::time <= '18:00'"
+        f"  and not w && tstzrange('{off_from}', '{off_to}')) and count(*) > 3"
+        f" from private.ac_open_windows('{ADULT}', now() + interval '12 hours', now() + interval '14 days') w", None, "t")
+check("the storefront lists those windows", len(page.get("windows", [])) > 3, str(len(page.get("windows", []))))
+
+# Invite links: a member who joins through the link is the coach's for good.
+C3 = str(uuid.uuid4())
+value(f"insert into auth.users (id, email) values ('{C3}', 'c3@academy.test')")
+code = coach_field("invite_code")
+allowed("the invite link names its coach", f"select academy_invite('{code.lower()}') ->> 'username'", ANON, username)
+allowed("joining through it records the coach",
+        f"select academy_join({adult_year}, 3, 'NG', 'Africa/Lagos', '{{en}}'::text[], '{TERMS}', '{code}') ->> 'invited_by'",
+        C3, ADULT)
+
+# Ranking: a newer coach gets the new-coach boost.
+C2 = str(uuid.uuid4())
+value(f"insert into auth.users (id, email) values ('{C2}', 'c2@academy.test')")
+allowed("a second coach joins", join(C2, adult_year, 4) + " is not null", C2, "t")
+value(f"insert into coaches (profile_id, currency, status, headline, bio, price_minor, listed_at) values "
+      f"('{C2}', 'NGN', 'listed', 'Openings', 'Bio', 600000, now())")
+value(f"update coaches set listed_at = now() - interval '20 days' where profile_id = '{ADULT}'")
+allowed("the newer coach ranks first while everything else is equal",
+        "select coach_search('{}') -> 'coaches' -> 0 ->> 'id'", ANON, C2)
+allowed("a draft coach has no public storefront", f"select academy_coach_page((select username from profiles "
+        f"where id = '{EDGE}')) is null", ANON, "t")
+
+# Pausing and removing.
+allowed("the coach pauses", "select academy_coach_pause(true) ->> 'status'", ADULT, "paused")
+allowed("a paused coach is out of search", search('{"q": "adaeze"}'), ANON, "0")
+allowed("and comes back", "select academy_coach_pause(false) ->> 'status'", ADULT, "listed")
+allowed("staff pause a coach", f"select academy_coach_set_status('{ADULT}', 'paused', 'Three cancellations') ->> 'status'",
+        ADMIN2, "paused")
+denied("a coach can't undo a staff pause", "select academy_coach_pause(false)", ADULT, "not_paused_by_you")
+allowed("staff relist", f"select academy_list_coach('{ADULT}') ->> 'status'", ADMIN2, "listed")
+allowed("staff remove a coach", f"select academy_coach_set_status('{ADULT}', 'removed', 'Fake ID') ->> 'status'",
+        ADMIN2, "removed")
+allowed("the coach role goes with it", f"select 'coach' = any(roles) from academy_members where profile_id = '{ADULT}'",
+        ADULT, "f")
+denied("a removed coach can't be listed again", f"select academy_list_coach('{ADULT}')", ADMIN2, "not_in_review")
+allowed("their invite link stops working", f"select academy_invite('{code}') is null", ANON, "t")
+
 sys.exit(1 if report() else 0)

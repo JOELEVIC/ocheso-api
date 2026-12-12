@@ -5,6 +5,10 @@ Week 1: countries, joining, your academy profile, waitlists, public profiles,
 and the admin's country switchboard and staff list.
 Week 2: ratings - linking Lichess, Chess.com and FIDE, the Index and levels,
 and the reviewers' FIDE queue.
+Week 3: coaches - the application, availability and time off, the reviewers'
+coach queue and the listing bar, search, the storefront and invite links.
+Uploads (ID, sample lesson) go straight from the browser to Supabase Storage
+under the coach's own token; only their paths come through here.
 
 Like every router here, these routes shape requests and answers; the database
 decides (db/academy.sql). Every route answers 503 `academy_off` until
@@ -23,8 +27,9 @@ from academy import index as academy_index
 from academy import links
 from config import settings
 from db import CallerDb, Refusal, UserDb, academy_call, rows
-from schemas.academy import (CountryChange, JoinIn, LinkDecision, LinkIn, MemberUpdate, RolesIn, StaffChange,
-                             WaitlistIn)
+from schemas.academy import (AvailabilitySlot, CoachPause, CoachReview, CoachStatusIn, CoachSubmit, CoachUpdate,
+                             CountryChange, JoinIn, LinkDecision, LinkIn, MemberUpdate, RolesIn, StaffChange,
+                             TimeOffIn, WaitlistIn)
 
 
 def academy_on() -> None:
@@ -199,6 +204,110 @@ def remove_link(link_id: str, db: UserDb):
     db.rpc("academy_link_remove", {"p_link": link_id}).execute()
 
 
+
+# -----------------------------------------------------------------------------
+# Coaches: search, storefront, invite links (public)
+# -----------------------------------------------------------------------------
+
+@router.get("/coaches", summary="Search listed coaches, best first")
+def coaches(db: CallerDb,
+            q: Optional[str] = Query(None, max_length=60),
+            language: Optional[str] = Query(None, pattern=r"^[a-z]{2,3}$"),
+            country: Optional[str] = Query(None, pattern=r"^[A-Za-z]{2}$"),
+            max_price: Optional[int] = Query(None, gt=0),
+            level_min: Optional[int] = Query(None, ge=1, le=10),
+            level_max: Optional[int] = Query(None, ge=1, le=10),
+            badge: Optional[str] = Query(None, pattern="^verified$"),
+            trial: Optional[bool] = None,
+            tz: Optional[str] = Query(None, max_length=64),
+            part: Optional[str] = Query(None, pattern="^(morning|afternoon|evening)$"),
+            days: Optional[str] = Query(None, pattern="^(weekdays|weekend)$"),
+            limit: int = Query(20, ge=1, le=50),
+            offset: int = Query(0, ge=0, le=1000)):
+    filters = {k: v for k, v in {
+        "q": q, "language": language, "country": country, "max_price": max_price, "level_min": level_min,
+        "level_max": level_max, "badge": badge, "trial": trial, "tz": tz, "part": part, "days": days,
+        "limit": limit, "offset": offset,
+    }.items() if v is not None}
+    return _data(db.rpc("coach_search", {"p_filters": filters}).execute())
+
+
+@router.get("/coaches/{username}", summary="A coach's storefront and open time for the next 14 days")
+def coach_page(username: str, db: CallerDb):
+    found = _data(db.rpc("academy_coach_page", {"p_username": username}).execute())
+    if not found:
+        raise Refusal(404, f"No listed coach is called @{username}.", code="not_found")
+    return found
+
+
+@router.get("/invite/{code}", summary="The coach behind an invite link")
+def invite(code: str, db: CallerDb):
+    found = _data(db.rpc("academy_invite", {"p_code": code}).execute()) if code.isalnum() and len(code) <= 16 else None
+    if not found:
+        raise Refusal(404, "That invite link isn't valid any more.", code="not_found")
+    return found
+
+
+# -----------------------------------------------------------------------------
+# Coaches: your application and Coach Studio
+# -----------------------------------------------------------------------------
+
+def _coach(response) -> dict:
+    found = _data(response)
+    if not found:
+        raise Refusal(404, "Start a coach application first.", code="not_coach")
+    return found
+
+
+@router.get("/coach", summary="Your coach profile, what is left before listing, your week")
+def my_coach(db: UserDb):
+    return _coach(db.rpc("academy_coach", {}).execute())
+
+
+@router.post("/coach", status_code=201, summary="Start a coach application (a draft)")
+def start_coach(db: UserDb):
+    return _coach(db.rpc("academy_coach_start", {}).execute())
+
+
+@router.patch("/coach", summary="Change your headline, bio, prices or lesson lengths")
+def update_coach(body: CoachUpdate, db: UserDb):
+    changes = body.model_dump(exclude_unset=True)
+    if not changes:
+        raise Refusal(400, "Nothing to change.", code="nothing_to_change")
+    return _coach(db.rpc("academy_coach_update", {"p": changes}).execute())
+
+
+@router.put("/coach/availability", summary="Replace your weekly hours (in your own time zone)")
+def set_availability(body: list[AvailabilitySlot], db: UserDb):
+    if len(body) > 60:
+        raise Refusal(400, "That's more times than a week holds.", code="invalid_availability")
+    return _coach(db.rpc("academy_coach_set_availability",
+                         {"p_slots": [s.model_dump() for s in body]}).execute())
+
+
+@router.post("/coach/time-off", summary="Add time off")
+def add_time_off(body: TimeOffIn, db: UserDb):
+    return _coach(db.rpc("academy_coach_time_off",
+                         {"p_from": body.starts_at, "p_to": body.ends_at, "p_on": True}).execute())
+
+
+@router.delete("/coach/time-off", summary="Remove time off")
+def remove_time_off(db: UserDb, starts_at: str = Query(alias="from", max_length=40),
+                    ends_at: str = Query(alias="to", max_length=40)):
+    return _coach(db.rpc("academy_coach_time_off", {"p_from": starts_at, "p_to": ends_at, "p_on": False}).execute())
+
+
+@router.post("/coach/submit", summary="Send your application for review")
+def submit_coach(body: CoachSubmit, db: UserDb):
+    return _coach(db.rpc("academy_coach_submit", {
+        "p_id_path": body.id_path, "p_sample_path": body.sample_path, "p_sample_url": body.sample_url,
+    }).execute())
+
+
+@router.post("/coach/pause", summary="Pause your listing, or come back")
+def pause_coach(body: CoachPause, db: UserDb):
+    return _coach(db.rpc("academy_coach_pause", {"p_paused": body.paused}).execute())
+
 # -----------------------------------------------------------------------------
 # Admin (the database checks the role on every call)
 # -----------------------------------------------------------------------------
@@ -245,3 +354,28 @@ def admin_links(db: UserDb, status: str = Query("claimed", pattern="^(claimed|ve
 @router.post("/admin/links/{link_id}", summary="Verify or reject a FIDE claim (reviewers)")
 def admin_decide_link(link_id: str, body: LinkDecision, db: UserDb):
     return _data(db.rpc("academy_verify_link", {"p_link": link_id, "p_ok": body.ok, "p_note": body.note}).execute())
+
+
+@router.get("/admin/coaches", summary="Coach applications in one status (reviewers)")
+def admin_coaches(db: UserDb,
+                  status: str = Query("submitted", pattern="^(draft|submitted|sample_review|listed|paused|removed)$")):
+    return _data(db.rpc("academy_coach_queue", {"p_status": status}).execute())
+
+
+@router.post("/admin/coaches/{coach_id}/review", summary="Decide a coach's ID check and/or sample (reviewers)")
+def admin_review_coach(coach_id: str, body: CoachReview, db: UserDb):
+    return _data(db.rpc("academy_review_coach", {
+        "p_coach": coach_id, "p_id_ok": body.id_ok, "p_sample_ok": body.sample_ok, "p_note": body.note,
+    }).execute())
+
+
+@router.post("/admin/coaches/{coach_id}/list", summary="List a coach once the listing bar holds (reviewers)")
+def admin_list_coach(coach_id: str, db: UserDb):
+    return _data(db.rpc("academy_list_coach", {"p_coach": coach_id}).execute())
+
+
+@router.post("/admin/coaches/{coach_id}/status", summary="Pause or remove a coach (reviewers)")
+def admin_coach_status(coach_id: str, body: CoachStatusIn, db: UserDb):
+    return _data(db.rpc("academy_coach_set_status", {
+        "p_coach": coach_id, "p_status": body.status, "p_note": body.note,
+    }).execute())
