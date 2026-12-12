@@ -13,7 +13,7 @@ PGPORT=$(echo "$PG" | sed -E 's/.*-p ([^ ]+).*/\1/')
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
 status=0
-for suite in rls play agents platforms; do
+for suite in rls play agents platforms academy; do
   db="ocheso_test_$suite"
   dropdb $PG --if-exists "$db" 2>/dev/null
   createdb $PG "$db"

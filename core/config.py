@@ -42,7 +42,35 @@ class Settings(BaseSettings):
     MAIL_FROM: str = ""
     RESEND_API_URL: str = "https://api.resend.com"
 
+    # Ocheso Academy (docs/OCHESO_ACADEMY_SPEC.md). Off by default: until it is
+    # on, every /v1/academy route answers 503 academy_off, so nothing half-built
+    # is reachable in production. Its database is db/academy.sql.
+    ACADEMY_ENABLED: bool = False
+    # Paystack's SECRET key (sk_test_... or sk_live_...). A payment provider's key,
+    # never a Supabase one: holding it gives the API no way around row level
+    # security. PAYSTACK_ENV must say which kind it is, so a live key can't be
+    # deployed where a test one was meant (checked below).
+    PAYSTACK_SECRET_KEY: str = ""
+    PAYSTACK_ENV: str = "test"
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    @model_validator(mode="after")
+    def _paystack_matches_env(self) -> "Settings":
+        if self.PAYSTACK_ENV not in ("test", "live"):
+            raise ValueError("PAYSTACK_ENV must be test or live.")
+        key = self.PAYSTACK_SECRET_KEY
+        if key and not key.startswith(f"sk_{self.PAYSTACK_ENV}_"):
+            raise ValueError(
+                f"PAYSTACK_ENV is {self.PAYSTACK_ENV} but PAYSTACK_SECRET_KEY is not an "
+                f"sk_{self.PAYSTACK_ENV}_ key. Set both together."
+            )
+        return self
+
+    @property
+    def paystack_mode(self) -> str:
+        """off, test or live: what /health reports."""
+        return self.PAYSTACK_ENV if self.PAYSTACK_SECRET_KEY else "off"
 
     @model_validator(mode="after")
     def _public_key_only(self) -> "Settings":

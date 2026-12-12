@@ -180,9 +180,26 @@ _STATUS = {
 _CODE = {"OC429": "rate_limited", "OC401": "session_expired", "OC403": "origin_not_allowed"}
 
 
+def _academy(code: str, error: APIError) -> Optional[HTTPException]:
+    """Ocheso Academy's refusals (db/academy.sql): SQLSTATE 'OA' + the HTTP
+    status, a sentence for people as the message and a stable code word as
+    the HINT. Both pass through, so the site can branch on `code`."""
+    if len(code) != 5 or not code.startswith("OA") or not code[2:].isdigit():
+        return None
+    status = int(code[2:])
+    if status not in CODES:
+        status = 400
+    word = getattr(error, "hint", None) or CODES.get(status, "error")
+    headers = {"Retry-After": "60"} if status == 429 else None
+    return Refusal(status, error.message or "That request could not be completed.", code=word, headers=headers)
+
+
 def fail(error: APIError) -> HTTPException:
     """Turn a database refusal into the HTTP answer that describes it."""
     code = getattr(error, "code", None) or ""
+    academy = _academy(code, error)
+    if academy is not None:
+        return academy
     status = _STATUS.get(code, 400)
     # Our own functions raise sentences written for people; pass those through.
     # For everything else, keep Postgres internals out of the response.

@@ -33,7 +33,7 @@ bearers (db.py); each travels as a hash inside a request this API signs.
 from __future__ import annotations
 
 from config import settings
-from routers import embed, internal, invites, orgs, participants, platform, play, profiles, staff, tournaments
+from routers import academy, embed, internal, invites, orgs, participants, platform, play, profiles, staff, tournaments
 from web import make_app
 
 # The light function. Agents (/v1/agents, /v1/agent-keys, /v1/connect) are a
@@ -59,6 +59,7 @@ app.include_router(orgs.router)
 app.include_router(platform.router)
 app.include_router(embed.router)
 app.include_router(internal.router)
+app.include_router(academy.router)
 
 
 @app.get("/", tags=["Health"], include_in_schema=False)
@@ -72,4 +73,7 @@ def health():
     # which is the claim the old test-connection route made without checking.
     # `mail` is whether this process CAN send (both Resend settings present):
     # off means invitations wait in the outbox, not that they were sent.
-    return {"ok": True, "service": "ocheso-api", "mail": "on" if settings.mail_on else "off"}
+    # `academy` is the ACADEMY_ENABLED switch; `paystack` is off, test or live -
+    # which key the API holds, not whether Paystack is reachable.
+    return {"ok": True, "service": "ocheso-api", "mail": "on" if settings.mail_on else "off",
+            "academy": "on" if settings.ACADEMY_ENABLED else "off", "paystack": settings.paystack_mode}
