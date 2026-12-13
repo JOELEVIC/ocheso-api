@@ -68,6 +68,15 @@ class StaffChange(BaseModel):
     on: bool
 
 
+class StaffNamed(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=2, max_length=41)
+    role: Literal["admin", "reviewer", "editor", "finance", "support"]
+    country: Optional[str] = Field(default=None, pattern=r"^[A-Z]{2}$")
+    on: bool
+
+
 class LinkIn(BaseModel):
     """Start linking a rating: a FIDE ID, or a Lichess / Chess.com username."""
 
@@ -317,3 +326,22 @@ class HideReviewIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reason: str = Field(min_length=3, max_length=300)
+
+
+class FlagDecision(BaseModel):
+    """An admin's decision on a fair-play flag (academy_flag_decide)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["cleared", "actioned"]
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class FlagRaise(BaseModel):
+    """A flag raised by hand (academy_flag_raise)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=2, max_length=40)
+    pool: Optional[Literal["blitz", "rapid", "classical"]] = None
+    note: str = Field(min_length=1, max_length=500)

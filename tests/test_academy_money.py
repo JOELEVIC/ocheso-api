@@ -302,11 +302,14 @@ def test_the_tick_runs_what_is_due_and_survives_a_failing_job(monkeypatch, on):
             return {"built": [{"id": "b1", "status": "built"}]}
         if kind == "ac-tick-audit":
             return {"unbalanced_txns": 0, "total": 0}
+        if kind == "ac-tick-purge":
+            return {"due": 2, "sent": 0, "waiting": "storage key not set in Vault"}
         return {}
 
     out = tick.run_tick(call)
     assert out["done"]["release"] == "error: RuntimeError"
-    assert out["done"]["audit"] == {"unbalanced_txns": 0, "total": 0}
+    assert out["done"]["audit"] == {"unbalanced_txns": 0, "total": 0,
+                                    "purge": {"due": 2, "sent": 0, "waiting": "storage key not set in Vault"}}
     # A batch waiting for finance is built, not sent.
     assert out["done"]["payouts:NG"] == {"built": [{"id": "b1", "status": "built"}], "sent": []}
     assert ("ac-payout-build", {"country": "NG"}) in calls

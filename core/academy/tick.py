@@ -60,7 +60,12 @@ def _run(job: str, call: Call) -> Any:
         report = call("ac-tick-audit", {}) or {}
         if report.get("unbalanced_txns") or report.get("total"):
             log.error("ACADEMY LEDGER DRIFT: %s", report)
-        return report
+        # ID images 30 days after the decision (spec §9); the database asks
+        # Storage itself, with a key that only it holds.
+        purge = call("ac-tick-purge", {}) or {}
+        if purge.get("waiting") or purge.get("failed"):
+            log.warning("ACADEMY ID PURGE: %s", purge)
+        return {**report, "purge": purge}
     if job.startswith("payouts:"):
         built = (call("ac-payout-build", {"country": job.split(":", 1)[1]}) or {}).get("built") or []
         sent = [money.send_batch(b["id"], call) for b in built if b.get("status") == "confirmed"]

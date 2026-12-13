@@ -34,8 +34,8 @@ from config import settings
 from db import CallerDb, Refusal, UserDb, academy_call, rows
 from schemas.academy import (AvailabilitySlot, CoachPause, CoachReview, CoachStatusIn, CoachSubmit, CoachUpdate,
                              CountryChange, DisputeDecision, PayoutAccountIn, ArticleIn, ArticleStatusIn, BoardIn,
-                             EventIn, GoalIn, GuideStepIn, HideReviewIn, HomeworkCheck, HomeworkIn, HomeworkSubmit,
-                             MessageIn, ReviewIn, DisputeIn, HoldIn, JoinIn, LessonUpdate, LinkDecision,
+                             EventIn, FlagDecision, FlagRaise, GoalIn, GuideStepIn, HideReviewIn, HomeworkCheck, HomeworkIn, HomeworkSubmit,
+                             MessageIn, ReviewIn, DisputeIn, StaffNamed, HoldIn, JoinIn, LessonUpdate, LinkDecision,
                              LinkIn, MemberUpdate, PayIn, RolesIn, StaffChange, TimeOffIn, WaitlistIn)
 
 log = logging.getLogger("ocheso.academy")
@@ -333,9 +333,16 @@ def admin_set_country(code: str, body: CountryChange, db: UserDb):
     }).execute())
 
 
-@router.get("/admin/staff", summary="Academy staff (admin sees everyone, others themselves)")
+@router.get("/admin/staff", summary="Academy staff with their usernames (admin)")
 def admin_staff(db: UserDb):
-    return rows(db.table("academy_staff").select("*").order("granted_at").execute())
+    return _data(db.rpc("academy_staff_list", {}).execute())
+
+
+@router.post("/admin/staff/named", summary="Grant or remove a staff role by username (admin)")
+def admin_set_staff_named(body: StaffNamed, db: UserDb):
+    return _data(db.rpc("academy_set_staff_named", {
+        "p_username": body.username, "p_role": body.role, "p_country": body.country, "p_on": body.on,
+    }).execute())
 
 
 @router.post("/admin/staff", summary="Grant or remove a staff role (admin)")
@@ -758,3 +765,32 @@ def admin_events(db: UserDb, country: str = Query("NG", pattern="^[A-Z]{2}$")):
 def admin_save_event(body: EventIn, db: UserDb):
     return _data(db.rpc("academy_event_save", {"p": body.model_dump(mode="json", exclude_none=True)}).execute())
 
+
+# -----------------------------------------------------------------------------
+# The ratings desk (week 7, spec §7): index tables, the FIDE list, fair-play flags
+# -----------------------------------------------------------------------------
+@router.get("/admin/ratings", summary="Index table versions, the FIDE list, open flags (admin)")
+def admin_ratings(db: UserDb):
+    return _data(db.rpc("academy_ratings_desk", {}).execute())
+
+
+@router.get("/admin/ratings/flags", summary="Fair-play flags in one status (admin)")
+def admin_rating_flags(db: UserDb, status: str = Query("open", pattern="^(open|cleared|actioned)$")):
+    return _data(db.rpc("academy_rating_flags", {"p_status": status}).execute())
+
+
+@router.post("/admin/ratings/flags", summary="Raise a flag by hand (admin)")
+def admin_raise_flag(body: FlagRaise, db: UserDb):
+    return _data(db.rpc("academy_flag_raise", {"p_username": body.username, "p_pool": body.pool,
+                                               "p_note": body.note}).execute())
+
+
+@router.post("/admin/ratings/flags/{flag_id}", summary="Clear a flag, or say what was done (admin)")
+def admin_decide_flag(flag_id: UUID, body: FlagDecision, db: UserDb):
+    return _data(db.rpc("academy_flag_decide", {"p_flag": str(flag_id), "p_status": body.status,
+                                                "p_note": body.note}).execute())
+
+
+@router.post("/admin/ratings/recompute", summary="Recompute stale Indexes, a batch at a time (admin)")
+def admin_recompute(db: UserDb, limit: int = Query(200, ge=1, le=1000)):
+    return _data(db.rpc("academy_recompute_index", {"p_limit": limit}).execute())

@@ -16,6 +16,7 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import os
 import re
 import subprocess
 import sys
@@ -1131,5 +1132,115 @@ denied("an http link is refused", "select academy_event_save('{\"name\": \"Abuja
        "\"url\": \"http://x.ng\"}')", EDITOR, "invalid_event")
 allowed("anyone sees the upcoming events", "select academy_events('NG') -> 0 ->> 'name'", ANON, "Lagos Open")
 denied("nobody reads the articles table directly", "select 1/count(*) from articles", ANON)
+
+# -----------------------------------------------------------------------------
+# Week 7: fair-play flags, the ratings desk, the ID purge, the security sweep
+# -----------------------------------------------------------------------------
+B1_PEAK = float(value(f"select max(rating) from rating_history where profile_id = '{B1}' and pool = 'rapid' "
+                      f"and at > now() - interval '14 days'"))
+value(f"insert into rating_history (profile_id, pool, rating, rd) values ('{B1}', 'rapid', {B1_PEAK - 100}, 80)")
+check("a 100-point drop raises nothing",
+      value(f"select count(*) from rating_flags where profile_id = '{B1}'") == "0")
+value(f"insert into rating_history (profile_id, pool, rating, rd) values ('{B1}', 'rapid', {B1_PEAK - 160}, 80)")
+check("a drop of more than 150 in 14 days raises a flag",
+      value(f"select count(*) from rating_flags where profile_id = '{B1}' and kind = 'sudden_drop' and status = 'open' "
+            f"and (detail ->> 'drop')::int >= 160") == "1")
+value(f"insert into rating_history (profile_id, pool, rating, rd) values ('{B1}', 'rapid', {B1_PEAK - 200}, 80)")
+value(f"insert into rating_history (profile_id, pool, rating, rd) values ('{B2}', 'rapid', 1000, 300)")
+check("an unsettled rating (RD 300) swinging down raises nothing",
+      value(f"select count(*) from rating_flags where profile_id = '{B2}'") == "0")
+check("a further drop doesn't raise a second one",
+      value(f"select count(*) from rating_flags where profile_id = '{B1}'") == "1")
+denied("nobody reads the flags table", "select 1/count(*) from rating_flags", B1)
+denied("a reviewer can't open the ratings desk", "select academy_ratings_desk()", SUPPORT_NG, "staff_only")
+denied("nor the flags", "select academy_rating_flags('open')", SUPPORT_NG, "staff_only")
+allowed("an admin opens the desk", "select academy_ratings_desk() ->> 'index_version'", ADMIN, "1")
+check("the desk counts open flags",
+      json.loads(allowed("with the open flag", "select academy_ratings_desk()", ADMIN) or "{}").get("open_flags") == 1)
+FLAGS = json.loads(allowed("an admin lists open flags", "select academy_rating_flags('open')", ADMIN) or "[]")
+FLAG = FLAGS[0]["id"] if FLAGS else ""
+check("a flag carries the history to judge it", bool(FLAGS) and len(FLAGS[0].get("history", [])) >= 3, str(FLAGS)[:300])
+denied("actioning needs a note", f"select academy_flag_decide('{FLAG}', 'actioned')", ADMIN, "note_required")
+allowed("an admin clears it", f"select academy_flag_decide('{FLAG}', 'cleared', 'Lost to a stronger player') ->> 'status'",
+        ADMIN, "cleared")
+denied("a decided flag stays decided", f"select academy_flag_decide('{FLAG}', 'actioned', 'x')", ADMIN, "already_decided")
+check("the decision is audited", value(f"select count(*) from private.academy_audit where action = 'flag.cleared' "
+                                       f"and subject_id = '{FLAG}'") == "1")
+B1_NAME = value(f"select username from profiles where id = '{B1}'")
+allowed("an admin raises one by hand", f"select academy_flag_raise('{B1_NAME}', 'rapid', 'Arbiter report') ->> 'kind'",
+        ADMIN, "manual")
+denied("not twice", f"select academy_flag_raise('{B1_NAME}', 'rapid', 'Again')", ADMIN, "already_open")
+check("the reason is kept apart from the decision note",
+      value(f"select detail ->> 'reason' from rating_flags where kind = 'manual'") == "Arbiter report")
+denied("a member can't recompute the Index", "select academy_recompute_index(10)", PUPIL, "staff_only")
+allowed("an admin recomputes stale Indexes", "select (academy_recompute_index(50) ->> 'version')", ADMIN, "1")
+check("and is audited", value("select count(*) from private.academy_audit where action = 'index.recompute'") == "1")
+
+ADMIN_NAME = value(f"select username from profiles where id = '{ADMIN}'")
+STAFF = json.loads(allowed("an admin grants a role by username",
+                           f"select academy_set_staff_named('@{B1_NAME}', 'editor', 'NG', true)", ADMIN) or "[]")
+check("the list names people", any(r.get("username") == B1_NAME and r.get("role") == "editor" for r in STAFF), str(STAFF)[:200])
+denied("a non-admin can't", f"select academy_set_staff_named('{ADMIN_NAME}', 'admin', null, true)", B1, "staff_only")
+denied("an unknown name is refused", "select academy_set_staff_named('nobody_here', 'editor', 'NG', true)", ADMIN,
+       "no_such_account")
+allowed("and takes it away", f"select jsonb_array_length(academy_set_staff_named('{B1_NAME}', 'editor', 'NG', false)) "
+        f"< {len(STAFF)}", ADMIN, "t")
+
+# ID images: deleted 30 days after the decision, through Storage (spec §9).
+value(f"update coaches set id_check = 'submitted' where profile_id = '{COACH}'")
+value(f"update coaches set id_check = 'passed' where profile_id = '{COACH}'")
+check("passing an ID stamps the decision",
+      value(f"select id_decided_at > now() - interval '1 minute' from coaches where profile_id = '{COACH}'") == "t")
+value(f"update coaches set id_document_path = '{COACH}/id/passport.jpg', id_decided_at = now() - interval '31 days' "
+      f"where profile_id = '{COACH}'")
+purge = json.loads(allowed("the audit job finds the image due", f"select academy_call({signed('ac-tick-purge', {})})",
+                           ANON) or "{}")
+check("without the Vault key nothing is deleted, and it says so",
+      purge.get("due", 0) >= 1 and purge.get("sent") == 0 and "Vault" in (purge.get("waiting") or ""), str(purge))
+check("the path is kept until it can be deleted",
+      value(f"select id_document_path from coaches where profile_id = '{COACH}'") == f"{COACH}/id/passport.jpg")
+value(f"update coaches set id_document_path = null where profile_id = '{COACH}'")
+
+# Chat: 60 messages an hour (spec §9).
+value(f"insert into lesson_messages (coach_id, student_id, sender, body) "
+      f"select '{COACH}', '{PUPIL}', '{PUPIL}', 'm' || g from generate_series(1, 60) g")
+denied("the 61st message in an hour waits", f"select academy_message_send('{COACH}', 'one more')", PUPIL, "slow_down")
+value(f"update lesson_messages set created_at = now() - interval '2 hours' where sender = '{PUPIL}'")
+
+# A signed request replayed word for word (spec §10): it can't double-settle.
+REPLAY = settle(REF, 600000, 9000)
+LEDGER_BEFORE = value("select count(*) from private.ledger_entries")
+allowed("a captured settle replayed is answered", REPLAY + " ->> 'status'", ANON, "already_settled")
+allowed("and again", REPLAY + " ->> 'status'", ANON, "already_settled")
+check("and the ledger doesn't move", value("select count(*) from private.ledger_entries") == LEDGER_BEFORE)
+TAMPERED = REPLAY.replace("600000", "6000000", 1)
+denied("a replay with the amount changed fails the signature", TAMPERED, ANON, "did not sign")
+
+# The sweep (spec §10): every academy table, whatever week added it.
+SRC = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "academy.sql")).read()
+PUBLIC_TABLES = sorted(set(re.findall(r"create table if not exists public\.([a-z_]+)", SRC)))
+PRIVATE_TABLES = sorted(set(re.findall(r"create table if not exists private\.([a-z_]+)", SRC)))
+check("the sweep found the tables", len(PUBLIC_TABLES) >= 25 and len(PRIVATE_TABLES) >= 5,
+      f"{len(PUBLIC_TABLES)} public, {len(PRIVATE_TABLES)} private")
+no_rls = value("select coalesce(string_agg(c.relname, ', '), '') from pg_class c join pg_namespace n on n.oid = c.relnamespace "
+               f"where n.nspname = 'public' and c.relname in ({', '.join(q(t) for t in PUBLIC_TABLES)}) "
+               "and not c.relrowsecurity")
+check("row-level security is on for every public academy table", no_rls == "", no_rls)
+anon_writes = value("select coalesce(string_agg(table_name || ':' || privilege_type, ', '), '') "
+                    "from information_schema.role_table_grants where grantee = 'anon' and table_schema = 'public' "
+                    f"and table_name in ({', '.join(q(t) for t in PUBLIC_TABLES)}) "
+                    "and privilege_type in ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE')")
+check("anon can write none of them", anon_writes == "", anon_writes)
+private_grants = value("select coalesce(string_agg(distinct table_name || ':' || grantee, ', '), '') "
+                       "from information_schema.role_table_grants where table_schema = 'private' "
+                       f"and table_name in ({', '.join(q(t) for t in PRIVATE_TABLES)}) "
+                       "and grantee in ('anon', 'authenticated', 'public')")
+check("nobody but the database reaches the private tables", private_grants == "", private_grants)
+for t in PUBLIC_TABLES:
+    ok, out = sql(f"set role anon; insert into public.{t} default values", None)
+    check(f"anon can't insert into {t}", not ok, out[:120])
+for t in PRIVATE_TABLES:
+    ok, out = sql(f"set role authenticated; set request.jwt.claim.sub = '{STRANGER}'; select 1 from private.{t} limit 1", None)
+    check(f"a member can't read private.{t}", not ok, out[:120])
 
 sys.exit(1 if report() else 0)

@@ -4252,8 +4252,9 @@ begin
   if char_length(btrim(coalesce(p_body, ''))) not between 1 and 2000 then
     perform private.ac_fail(400, 'invalid_message', 'Write up to 2,000 characters.');
   end if;
-  if (select count(*) from lesson_messages where sender = auth.uid() and created_at > now() - interval '1 minute') >= 20 then
-    perform private.ac_fail(429, 'slow_down', 'That''s a lot of messages. Wait a minute.');
+  -- Spec §9: 60 messages an hour.
+  if (select count(*) from lesson_messages where sender = auth.uid() and created_at > now() - interval '1 hour') >= 60 then
+    perform private.ac_fail(429, 'slow_down', 'That''s a lot of messages for one hour. Wait a little.');
   end if;
   insert into lesson_messages (coach_id, student_id, sender, body)
   values (pr.coach_id, pr.student_id, auth.uid(), btrim(p_body)) returning * into m;
@@ -5179,6 +5180,350 @@ On Ocheso, a trainer certificate shows on your coach page, but students choose b
 on conflict (slug) do nothing;
 
 -- =============================================================================
+-- Week 7: fair-play flags, the ratings desk, ID images deleted after 30 days
+-- (spec §5 audit job, §7 Ratings, §9)
+-- =============================================================================
+
+-- -----------------------------------------------------------------------------
+-- Fair play (spec §9): a drop of more than 150 Ocheso points within 14 days
+-- raises a flag, once the rating has settled (RD under 150). Staff read it beside the history and clear it or act on it.
+-- One open flag per person and pool; the table is reached only through the
+-- functions below.
+-- -----------------------------------------------------------------------------
+create table if not exists public.rating_flags (
+  id         uuid primary key default gen_random_uuid(),
+  profile_id uuid not null references public.profiles(id) on delete cascade,
+  kind       text not null check (kind in ('sudden_drop', 'manual')),
+  pool       text check (pool in ('blitz', 'rapid', 'classical')),
+  detail     jsonb not null default '{}'::jsonb,
+  status     text not null default 'open' check (status in ('open', 'cleared', 'actioned')),
+  note       text check (char_length(note) <= 500),
+  raised_by  uuid references public.profiles(id) on delete set null,
+  decided_by uuid references public.profiles(id) on delete set null,
+  decided_at timestamptz,
+  created_at timestamptz not null default now()
+);
+create unique index if not exists rating_flags_one_open
+  on public.rating_flags (profile_id, kind, coalesce(pool, '')) where status = 'open';
+create index if not exists rating_flags_status on public.rating_flags (status, created_at desc);
+alter table public.rating_flags enable row level security;
+revoke all on public.rating_flags from public, anon, authenticated;
+
+create or replace function private.ac_flag_drops()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  peak numeric;
+  at_peak timestamptz;
+begin
+  select h.rating, h.at into peak, at_peak
+    from rating_history h
+   where h.profile_id = new.profile_id and h.pool = new.pool and h.at > now() - interval '14 days'
+   order by h.rating desc, h.at desc limit 1;
+  -- Only once the rating has settled (RD under 150): a new player's rating
+  -- swings by 150 or more on a single result, and that is Glicko working.
+  if peak is not null and peak - new.rating > 150 and new.rd < 150 then
+    insert into rating_flags (profile_id, kind, pool, detail)
+    values (new.profile_id, 'sudden_drop', new.pool,
+            jsonb_build_object('peak', round(peak), 'peak_at', at_peak, 'now', round(new.rating),
+                               'drop', round(peak - new.rating), 'rd', round(new.rd),
+                               'games', (select games from ocheso_ratings
+                                          where profile_id = new.profile_id and pool = new.pool)))
+    on conflict do nothing;
+  end if;
+  return null;
+end $$;
+revoke all on function private.ac_flag_drops() from public, anon, authenticated;
+drop trigger if exists rating_history_flag on public.rating_history;
+create trigger rating_history_flag after insert on public.rating_history
+  for each row execute function private.ac_flag_drops();
+
+-- The ratings desk (spec §7): index table versions, the FIDE list, flags.
+create or replace function public.academy_ratings_desk()
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+declare
+  ver int := private.index_version();
+begin
+  if not private.academy_is('admin') then
+    perform private.ac_fail(403, 'staff_only', 'Only an academy admin can see the ratings desk.');
+  end if;
+  return jsonb_build_object(
+    'index_version', ver,
+    'tables', coalesce((select jsonb_agg(jsonb_build_object('version', t.version, 'rows', t.rows,
+                                                           'valid_from', t.valid_from) order by t.version desc)
+                          from (select version, count(*) as rows, min(valid_from) as valid_from
+                                  from index_tables group by version) t), '[]'::jsonb),
+    'rows', coalesce((select jsonb_agg(jsonb_build_object('system', system, 'pool', pool, 'a', a, 'b', b,
+                                                         'weight', weight) order by system, pool)
+                        from index_tables where version = ver), '[]'::jsonb),
+    'indexed', (select count(*) from ocheso_index),
+    'stale', (select count(*) from ocheso_index where table_version is distinct from ver),
+    'members', (select count(*) from academy_members),
+    'fide', (select jsonb_build_object('players', count(*),
+                                       'from_list', count(*) filter (where source = 'list'),
+                                       'from_lichess', count(*) filter (where source = 'lichess'),
+                                       'list_month', max(list_month), 'updated_at', max(updated_at))
+               from private.fide_players),
+    'open_flags', (select count(*) from rating_flags where status = 'open'));
+end $$;
+
+create or replace function public.academy_rating_flags(p_status text default 'open')
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not private.academy_is('admin') then
+    perform private.ac_fail(403, 'staff_only', 'Only an academy admin can see rating flags.');
+  end if;
+  if p_status not in ('open', 'cleared', 'actioned') then
+    perform private.ac_fail(400, 'invalid_status', 'That isn''t a flag status.');
+  end if;
+  return coalesce((select jsonb_agg(jsonb_build_object(
+      'id', f.id, 'kind', f.kind, 'pool', f.pool, 'detail', f.detail, 'status', f.status, 'note', f.note,
+      'created_at', f.created_at, 'decided_at', f.decided_at,
+      'player', jsonb_build_object('id', p.id, 'username', p.username, 'display_name', p.display_name),
+      'decided_by', (select username from profiles where id = f.decided_by),
+      'history', (select coalesce(jsonb_agg(jsonb_build_object('rating', round(h.rating), 'at', h.at)
+                                           order by h.at), '[]'::jsonb)
+                    from (select rating, at from rating_history
+                           where profile_id = f.profile_id and pool is not distinct from f.pool
+                             and at > f.created_at - interval '21 days'
+                           order by at desc limit 20) h))
+      order by f.created_at desc)
+    from rating_flags f join profiles p on p.id = f.profile_id
+   where f.status = p_status), '[]'::jsonb);
+end $$;
+
+create or replace function public.academy_flag_decide(p_flag uuid, p_status text, p_note text default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  f public.rating_flags;
+  done public.rating_flags;
+begin
+  if not private.academy_is('admin') then
+    perform private.ac_fail(403, 'staff_only', 'Only an academy admin can decide rating flags.');
+  end if;
+  if p_status not in ('cleared', 'actioned') then
+    perform private.ac_fail(400, 'invalid_status', 'A flag is cleared or actioned.');
+  end if;
+  if p_status = 'actioned' and coalesce(btrim(p_note), '') = '' then
+    perform private.ac_fail(400, 'note_required', 'Say what was done.');
+  end if;
+  select * into f from rating_flags where id = p_flag for update;
+  if not found then
+    perform private.ac_fail(404, 'not_found', 'No such flag.');
+  end if;
+  if f.status <> 'open' then
+    perform private.ac_fail(409, 'already_decided', 'That flag was already decided.');
+  end if;
+  update rating_flags set status = p_status, note = nullif(btrim(p_note), ''), decided_by = auth.uid(),
+                          decided_at = now()
+   where id = p_flag returning * into done;
+  perform private.ac_audit('flag.' || p_status, 'rating_flag', p_flag::text, to_jsonb(f), to_jsonb(done));
+  return to_jsonb(done);
+end $$;
+
+-- Raise a flag by hand (a report from an arbiter, a pattern seen elsewhere).
+create or replace function public.academy_flag_raise(p_username text, p_pool text, p_note text)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  who uuid;
+  made public.rating_flags;
+begin
+  if not private.academy_is('admin') then
+    perform private.ac_fail(403, 'staff_only', 'Only an academy admin can raise rating flags.');
+  end if;
+  select id into who from profiles where username = lower(btrim(p_username));
+  if who is null then
+    perform private.ac_fail(404, 'not_found', 'Nobody is called that.');
+  end if;
+  if p_pool is not null and p_pool not in ('blitz', 'rapid', 'classical') then
+    perform private.ac_fail(400, 'invalid_pool', 'That isn''t a pool.');
+  end if;
+  if coalesce(btrim(p_note), '') = '' then
+    perform private.ac_fail(400, 'note_required', 'Say why.');
+  end if;
+  -- The reason it was raised stays in detail; note is the decision's.
+  insert into rating_flags (profile_id, kind, pool, detail, raised_by)
+  values (who, 'manual', p_pool, jsonb_build_object('reason', btrim(p_note)), auth.uid())
+  on conflict do nothing
+  returning * into made;
+  if made.id is null then
+    perform private.ac_fail(409, 'already_open', 'There is already an open flag for that.');
+  end if;
+  perform private.ac_audit('flag.raise', 'rating_flag', made.id::text, null, to_jsonb(made));
+  return to_jsonb(made);
+end $$;
+
+-- Recompute the Index for members whose Index is missing or on an older
+-- table, oldest first, a batch at a time (an admin presses again for more).
+create or replace function public.academy_recompute_index(p_limit int default 200)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  ver  int := private.index_version();
+  pid  uuid;
+  n    int := 0;
+  left_over int;
+begin
+  if not private.academy_is('admin') then
+    perform private.ac_fail(403, 'staff_only', 'Only an academy admin can recompute the Index.');
+  end if;
+  for pid in
+    select m.profile_id
+      from academy_members m left join ocheso_index i on i.profile_id = m.profile_id
+     where i.profile_id is null or i.table_version is distinct from ver
+     order by i.computed_at nulls first
+     limit greatest(1, least(coalesce(p_limit, 200), 1000))
+  loop
+    perform private.compute_index(pid);
+    n := n + 1;
+  end loop;
+  select count(*) into left_over
+    from academy_members m left join ocheso_index i on i.profile_id = m.profile_id
+   where i.table_version is distinct from ver
+     and (i.profile_id is not null
+          or exists (select 1 from linked_ratings l where l.profile_id = m.profile_id and l.status = 'verified')
+          or exists (select 1 from ocheso_ratings r where r.profile_id = m.profile_id and r.games > 0));
+  perform private.ac_audit('index.recompute', 'index', ver::text, null,
+                           jsonb_build_object('done', n, 'left', left_over));
+  return jsonb_build_object('done', n, 'left', left_over, 'version', ver);
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- ID images are deleted 30 days after the decision (spec §9); the decision and
+-- the reviewer stay. Supabase refuses deletes straight from storage.objects,
+-- so the daily audit job asks the Storage API through pg_net, with a key the
+-- founder keeps in Vault as 'academy_storage_key' and the project URL as
+-- 'academy_storage_url'. Without them, nothing is deleted and the job reports
+-- how many images are waiting.
+-- -----------------------------------------------------------------------------
+alter table public.coaches add column if not exists id_decided_at timestamptz;
+alter table public.coaches add column if not exists id_purged_at timestamptz;
+update public.coaches set id_decided_at = reviewed_at
+ where id_decided_at is null and id_check in ('passed', 'failed') and reviewed_at is not null;
+
+create or replace function private.ac_coach_id_decided()
+returns trigger language plpgsql as $$
+begin
+  if new.id_check in ('passed', 'failed') and new.id_check is distinct from old.id_check then
+    new.id_decided_at := now();
+  elsif new.id_check = 'submitted' and new.id_check is distinct from old.id_check then
+    new.id_decided_at := null;
+    new.id_purged_at := null;
+  end if;
+  return new;
+end $$;
+revoke all on function private.ac_coach_id_decided() from public, anon, authenticated;
+drop trigger if exists coaches_id_decided on public.coaches;
+create trigger coaches_id_decided before update of id_check on public.coaches
+  for each row execute function private.ac_coach_id_decided();
+
+create table if not exists private.academy_purges (
+  path       text not null,
+  coach_id   uuid,
+  request_id bigint,
+  at         timestamptz not null default now()
+);
+revoke all on private.academy_purges from public, anon, authenticated;
+
+create or replace function private.ac_secret(p_name text)
+returns text language plpgsql stable security definer set search_path = public as $$
+declare v text;
+begin
+  if to_regclass('vault.decrypted_secrets') is null then
+    return null;
+  end if;
+  execute 'select decrypted_secret from vault.decrypted_secrets where name = $1 limit 1' into v using p_name;
+  return nullif(btrim(v), '');
+end $$;
+revoke all on function private.ac_secret(text) from public, anon, authenticated;
+
+create or replace function private.ac_tick_purge(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  key   text := private.ac_secret('academy_storage_key');
+  base  text := private.ac_secret('academy_storage_url');
+  c     record;
+  req   bigint;
+  sent  int := 0;
+  due   int;
+begin
+  select count(*) into due from coaches
+   where id_document_path is not null and id_decided_at < now() - interval '30 days';
+  if due = 0 then
+    return jsonb_build_object('due', 0, 'sent', 0);
+  end if;
+  if key is null or base is null or base !~ '^https://\S+$' or not exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                                                                    where n.nspname = 'net' and p.proname = 'http_delete') then
+    return jsonb_build_object('due', due, 'sent', 0, 'waiting', 'storage key not set in Vault');
+  end if;
+  for c in
+    select id, id_document_path from coaches
+     where id_document_path is not null and id_decided_at < now() - interval '30 days'
+     order by id_decided_at limit 50
+  loop
+    req := net.http_delete(
+      url := rtrim(base, '/') || '/storage/v1/object/academy-private/' || c.id_document_path,
+      headers := jsonb_build_object('Authorization', 'Bearer ' || key, 'apikey', key));
+    insert into private.academy_purges (path, coach_id, request_id) values (c.id_document_path, c.id, req);
+    update coaches set id_document_path = null, id_purged_at = now() where id = c.id;
+    sent := sent + 1;
+  end loop;
+  return jsonb_build_object('due', due, 'sent', sent,
+    -- Deletes from earlier days that Storage refused: staff see them on the desk.
+    'failed', (select count(*) from private.academy_purges p join net._http_response r on r.id = p.request_id
+                where p.at > now() - interval '7 days' and r.status_code not between 200 and 299));
+end $$;
+revoke all on function private.ac_tick_purge(jsonb) from public, anon, authenticated;
+
+-- -----------------------------------------------------------------------------
+-- Staff by name, for the console: the list with usernames, and a grant by
+-- username (academy_set_staff checks and audits it).
+-- -----------------------------------------------------------------------------
+create or replace function public.academy_staff_list()
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not private.academy_is('admin') then
+    perform private.ac_fail(403, 'staff_only', 'Only an academy admin can see the staff list.');
+  end if;
+  return coalesce((select jsonb_agg(jsonb_build_object(
+      'id', s.id, 'user_id', s.user_id, 'role', s.role, 'country', s.country, 'granted_at', s.granted_at,
+      'username', p.username, 'display_name', p.display_name,
+      'granted_by', (select username from profiles where id = s.granted_by)) order by p.username, s.role)
+    from academy_staff s join profiles p on p.id = s.user_id), '[]'::jsonb);
+end $$;
+
+create or replace function public.academy_set_staff_named(p_username text, p_role text, p_country text, p_on boolean)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare who uuid;
+begin
+  if not private.academy_is('admin') then
+    perform private.ac_fail(403, 'staff_only', 'Only an academy admin can change staff.');
+  end if;
+  select id into who from profiles where username = lower(btrim(ltrim(p_username, '@'))) and kind = 'account';
+  if who is null then
+    perform private.ac_fail(404, 'no_such_account', 'Nobody is called that.');
+  end if;
+  perform public.academy_set_staff(who, p_role, p_country, p_on);
+  return public.academy_staff_list();
+end $$;
+revoke all on function public.academy_staff_list() from public, anon;
+revoke all on function public.academy_set_staff_named(text, text, text, boolean) from public, anon;
+grant execute on function public.academy_staff_list() to authenticated;
+grant execute on function public.academy_set_staff_named(text, text, text, boolean) to authenticated;
+
+-- -----------------------------------------------------------------------------
+-- Who may call what (week 7)
+-- -----------------------------------------------------------------------------
+revoke all on function public.academy_ratings_desk() from public, anon;
+revoke all on function public.academy_rating_flags(text) from public, anon;
+revoke all on function public.academy_flag_decide(uuid, text, text) from public, anon;
+revoke all on function public.academy_flag_raise(text, text, text) from public, anon;
+revoke all on function public.academy_recompute_index(int) from public, anon;
+grant execute on function public.academy_ratings_desk() to authenticated;
+grant execute on function public.academy_rating_flags(text) to authenticated;
+grant execute on function public.academy_flag_decide(uuid, text, text) to authenticated;
+grant execute on function public.academy_flag_raise(text, text, text) to authenticated;
+grant execute on function public.academy_recompute_index(int) to authenticated;
+
+-- =============================================================================
 -- The dispatcher (spec §4.3)
 -- =============================================================================
 -- Requests the API signs for the academy: Paystack settlement, payouts, link
@@ -5199,7 +5544,7 @@ begin
                                      'ac-refund-started', 'ac-refund-result', 'ac-payout-account', 'ac-payout-build',
                                      'ac-payout-claim', 'ac-payout-sent', 'ac-payout-result', 'ac-tick-reminders',
                                      'ac-tick-pending', 'ac-tick-open', 'ac-tick-audit', 'ac-tick-due',
-                                     'ac-tick-goals']) then
+                                     'ac-tick-goals', 'ac-tick-purge']) then
     raise exception 'that request is for something else' using errcode = '28000';
   end if;
   case k
@@ -5247,6 +5592,8 @@ begin
       return private.ac_tick_audit(body);
     when 'ac-tick-due' then
       return private.ac_tick_due(body);
+    when 'ac-tick-purge' then
+      return private.ac_tick_purge(body);
     when 'ac-tick-goals' then
       return private.ac_tick_goals(body);
   end case;
