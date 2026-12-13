@@ -129,3 +129,120 @@ def signature_ok(raw_body: bytes, signature: Optional[str]) -> bool:
         return False
     expected = hmac.new(settings.PAYSTACK_SECRET_KEY.encode(), raw_body, hashlib.sha512).hexdigest()
     return hmac.compare_digest(expected, signature.strip().lower())
+
+
+# -----------------------------------------------------------------------------
+# Payout accounts, transfers and refunds (week 5)
+# -----------------------------------------------------------------------------
+PAYOUT_REFERENCE = re.compile(r"^OCHP-[0-9A-F]{16}$")
+ACCOUNT_NUMBER = re.compile(r"^[0-9]{10}$")  # NUBAN
+BANK_CODE = re.compile(r"^[0-9A-Za-z]{2,12}$")
+_banks: dict[str, Any] = {"at": 0.0, "list": []}
+BANKS_TTL_S = 86400
+
+
+def banks(now: Optional[float] = None) -> list[dict[str, str]]:
+    """Nigerian banks that take NUBAN transfers, cached for a day."""
+    import time
+
+    t = time.time() if now is None else now
+    if _banks["list"] and t - _banks["at"] < BANKS_TTL_S:
+        return _banks["list"]
+    data = _call("GET", "/bank?country=nigeria&currency=NGN&perPage=200")
+    rows = data if isinstance(data, list) else []
+    out = sorted(({"code": str(b["code"]), "name": str(b["name"])} for b in rows
+                  if b.get("active", True) and not b.get("is_deleted") and b.get("code") and b.get("name")),
+                 key=lambda b: b["name"].lower())
+    _banks.update(at=t, list=out)
+    return out
+
+
+def resolve(account_number: str, bank_code: str) -> str:
+    """The name on a bank account, as the bank holds it."""
+    if not ACCOUNT_NUMBER.match(account_number) or not BANK_CODE.match(bank_code):
+        raise PaystackError(400, "invalid_account", "Enter the 10-digit account number and choose the bank.")
+    try:
+        data = _call("GET", f"/bank/resolve?account_number={account_number}&bank_code={bank_code}")
+    except PaystackError as e:
+        if e.code == "provider_refused":
+            raise PaystackError(400, "account_not_found",
+                                "The bank doesn't know that account number. Check it and the bank.") from None
+        raise
+    name = data.get("account_name")
+    if not isinstance(name, str) or not name.strip():
+        raise PaystackError(400, "account_not_found", "The bank doesn't know that account number.")
+    return name.strip()
+
+
+def create_recipient(name: str, account_number: str, bank_code: str) -> str:
+    data = _call("POST", "/transferrecipient", {"type": "nuban", "name": name, "account_number": account_number,
+                                                 "bank_code": bank_code, "currency": "NGN"})
+    code = data.get("recipient_code")
+    if not isinstance(code, str) or not code.startswith("RCP_"):
+        raise PaystackError(502, "provider_refused", "The payment provider couldn't set up that account.")
+    return code
+
+
+def _words(name: str) -> set[str]:
+    return {w for w in re.sub(r"[^A-Z ]", " ", name.upper()).split() if len(w) > 1}
+
+
+def names_match(account_name: str, display_name: str) -> bool:
+    """Does the bank's name for the account belong to this coach? Two names in
+    common (or the coach's only name, if they gave one), in any order."""
+    have, want = _words(account_name), _words(display_name)
+    return bool(want) and len(have & want) >= min(2, len(want))
+
+
+def bulk_transfer(currency: str, transfers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """At most 100 per request (§4.2 step 5); `source: balance`."""
+    out: list[dict[str, Any]] = []
+    for i in range(0, len(transfers), 100):
+        chunk = transfers[i:i + 100]
+        data = _call("POST", "/transfer/bulk", {
+            "currency": currency, "source": "balance",
+            "transfers": [{"amount": t["amount"], "recipient": t["recipient"], "reference": t["reference"],
+                           "reason": "Ocheso Academy earnings"} for t in chunk]})
+        out.extend(d for d in (data if isinstance(data, list) else []) if isinstance(d, dict))
+    return out
+
+
+def transfer_fee(amount_minor: int) -> int:
+    """Paystack's NGN transfer fee tiers (spec §4.2: confirm in test mode):
+    ₦10 up to ₦5,000, ₦25 up to ₦50,000, ₦50 above."""
+    if amount_minor <= 500000:
+        return 1000
+    if amount_minor <= 5000000:
+        return 2500
+    return 5000
+
+
+def verify_transfer(reference: str) -> dict[str, Any]:
+    """{reference, status, transfer_code, fee, reason} for ac-payout-result."""
+    if not PAYOUT_REFERENCE.match(reference):
+        raise PaystackError(404, "not_found", "No such payout.")
+    data = _call("GET", f"/transfer/verify/{reference}")
+    if data.get("reference") not in (None, reference):
+        raise PaystackError(502, "provider_refused", "The payment provider answered about another transfer.")
+    amount = int(data.get("amount") or 0)
+    fee = data.get("fee_charged", data.get("fees"))
+    return {"reference": reference, "status": str(data.get("status") or "unknown"),
+            "transfer_code": data.get("transfer_code"),
+            "fee": int(fee) if isinstance(fee, (int, float)) else transfer_fee(amount),
+            "reason": data.get("reason") or data.get("failures") or None}
+
+
+def refund(reference: str, amount_minor: int) -> Optional[str]:
+    """Ask Paystack to refund part or all of a charge; its refund id."""
+    if not REFERENCE.match(reference):
+        raise PaystackError(404, "not_found", "No such payment.")
+    data = _call("POST", "/refund", {"transaction": reference, "amount": amount_minor})
+    rid = data.get("id")
+    return str(rid) if rid is not None else None
+
+
+def refund_status(refund_id: str) -> str:
+    if not re.match(r"^[0-9A-Za-z_-]{1,40}$", refund_id):
+        raise PaystackError(404, "not_found", "No such refund.")
+    data = _call("GET", f"/refund/{refund_id}")
+    return str(data.get("status") or "unknown")

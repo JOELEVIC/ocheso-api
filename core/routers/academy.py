@@ -29,11 +29,11 @@ from postgrest import APIError
 
 from academy import index as academy_index
 from academy import links
-from academy import paystack
+from academy import money, paystack
 from config import settings
 from db import CallerDb, Refusal, UserDb, academy_call, rows
 from schemas.academy import (AvailabilitySlot, CoachPause, CoachReview, CoachStatusIn, CoachSubmit, CoachUpdate,
-                             CountryChange, DisputeDecision, DisputeIn, HoldIn, JoinIn, LessonUpdate, LinkDecision,
+                             CountryChange, DisputeDecision, PayoutAccountIn, DisputeIn, HoldIn, JoinIn, LessonUpdate, LinkDecision,
                              LinkIn, MemberUpdate, PayIn, RolesIn, StaffChange, TimeOffIn, WaitlistIn)
 
 log = logging.getLogger("ocheso.academy")
@@ -396,14 +396,7 @@ def _paystack(error: paystack.PaystackError) -> Refusal:
 
 
 def settle(reference: str) -> Optional[dict]:
-    """Ask Paystack about a payment and settle it if it succeeded. The only
-    path to the settler: a verify, never a webhook's word."""
-    verified = paystack.verify(reference)
-    if verified.status == "success":
-        return academy_call("ac-settle", verified.settle_body())
-    if verified.status in ("failed", "abandoned"):
-        academy_call("ac-payment-failed", {"reference": reference, "status": verified.status})
-    return None
+    return money.settle(reference)
 
 
 @router.post("/lessons/hold", status_code=201, summary="Hold a time with a coach for 15 minutes while you pay")
@@ -496,6 +489,14 @@ def admin_lessons(db: UserDb, status: str = Query("disputed", pattern="^(dispute
 def admin_decide(lesson_id: UUID, body: DisputeDecision, db: UserDb):
     if body.outcome == "split" and body.student_bps is None:
         raise Refusal(400, "Say the student's share of the split.", code="invalid_split")
+    if body.outcome == "refund_card":
+        if not paystack.enabled():
+            raise Refusal(503, "Card refunds need Paystack switched on.", code="payments_unavailable")
+        r = _data(db.rpc("academy_refund_to_card", {"p_lesson": str(lesson_id), "p_note": body.note}).execute())
+        # If Paystack is slow or refuses now, the tick sends it again in a
+        # few minutes; the money already sits in refunds in flight.
+        sent = money.send_refund(r)
+        return {"status": "refunded", "refund": {**r, "sent": sent}}
     return _data(db.rpc("academy_decide_dispute", {
         "p_lesson": str(lesson_id), "p_outcome": body.outcome, "p_student_bps": body.student_bps,
         "p_note": body.note,
@@ -517,12 +518,12 @@ async def paystack_webhook(request: Request):
         raise Refusal(400, "Not JSON.", code="bad_request")
     name = str(event.get("event") or "")
     data = event.get("data") or {}
-    key = str(data.get("reference") or data.get("transfer_code") or "")
-    if name != "charge.success" or not key:
-        # Transfers and refunds arrive with payouts and card refunds (week 5).
+    key = money.webhook_key(name, data)
+    if name not in ("charge.success", "transfer.success", "transfer.failed", "transfer.reversed",
+                    "refund.processed", "refund.failed") or not key:
         log.info("paystack event %s ignored", name)
         return {"ok": True}
-    if not paystack.REFERENCE.match(key):
+    if name == "charge.success" and not paystack.REFERENCE.match(key):
         log.info("paystack charge %s is not an academy payment", key)
         return {"ok": True}
 
@@ -530,18 +531,81 @@ async def paystack_webhook(request: Request):
         seen = academy_call("ac-webhook-seen", {"event": name, "key": key, "peek": True})
         if seen and seen.get("seen"):
             return {"ok": True, "duplicate": True}
-        try:
-            settle(key)
-        except APIError as e:
-            # A refusal that won't change on retry (amount_mismatch, unknown
-            # reference): logged for support, and not asked for again.
-            log.error("paystack charge %s refused: %s", key, e.message)
-        academy_call("ac-webhook-seen", {"event": name, "key": key})
+        what = money.handle_event(name, data)
+        if what not in ("not ours", "ignored", "no refund id"):
+            academy_call("ac-webhook-seen", {"event": name, "key": key})
         return {"ok": True}
 
     try:
         return await run_in_threadpool(handle)
     except paystack.PaystackError as e:
-        # Not yet confirmed by verify: a non-2xx makes Paystack try again later.
+        # Not yet confirmed by Paystack's own verify: a non-2xx makes it retry.
         raise Refusal(503, "Try again later.", code=e.code)
+
+
+# -----------------------------------------------------------------------------
+# Payout accounts and payouts (week 5, spec §3.7, §4.2 step 5)
+# -----------------------------------------------------------------------------
+@router.get("/banks", summary="Banks a coach can be paid into (Nigeria)")
+def banks(db: UserDb):
+    _coach(db.rpc("academy_coach", {}).execute())
+    try:
+        return paystack.banks()
+    except paystack.PaystackError as e:
+        raise _paystack(e)
+
+
+@router.post("/coach/payout-account", summary="Set the bank account your earnings are paid into")
+def set_payout_account(body: PayoutAccountIn, db: UserDb):
+    """The account is resolved with Paystack and a transfer recipient made; the
+    full number goes to Paystack once and is never stored (spec §3.7)."""
+    me = _coach(db.rpc("academy_coach", {}).execute())
+    try:
+        bank = next((b for b in paystack.banks() if b["code"] == body.bank_code), None)
+        if bank is None:
+            raise Refusal(400, "Choose your bank from the list.", code="invalid_account")
+        name = paystack.resolve(body.account_number, body.bank_code)
+        recipient = paystack.create_recipient(name, body.account_number, body.bank_code)
+    except paystack.PaystackError as e:
+        raise _paystack(e)
+    match = paystack.names_match(name, me.get("display_name") or "")
+    return academy_call("ac-payout-account", {
+        "by": me["profile_id"], "bank_code": body.bank_code, "bank_name": bank["name"], "last4": body.account_number[-4:],
+        "account_name": name, "recipient_code": recipient, "name_match": match})
+
+
+@router.get("/coach/payouts", summary="Your payouts")
+def my_payouts(db: UserDb):
+    return _data(db.rpc("academy_my_payouts", {}).execute())
+
+
+@router.post("/admin/coaches/{coach_id}/payout-account/accept",
+             summary="Accept a payout account whose name didn't match (reviewers)")
+def admin_accept_account(coach_id: UUID, db: UserDb):
+    return _data(db.rpc("academy_accept_payout_account", {"p_coach": str(coach_id)}).execute())
+
+
+@router.get("/admin/money", summary="Payout batches, refunds and the books (finance)")
+def admin_money(db: UserDb, country: str = Query("NG", pattern="^[A-Z]{2}$")):
+    return _data(db.rpc("academy_money", {"p_country": country}).execute())
+
+
+@router.post("/admin/payouts/build", summary="Build this week's payout batch now (finance)")
+def admin_build_payouts(db: UserDb, country: str = Query("NG", pattern="^[A-Z]{2}$")):
+    _data(db.rpc("academy_money", {"p_country": country}).execute())  # refuses anyone but finance
+    built = (academy_call("ac-payout-build", {"country": country}) or {}).get("built") or []
+    return {"built": built, "sent": [money.send_batch(b["id"]) for b in built if b.get("status") == "confirmed"]}
+
+
+@router.post("/admin/payouts/{batch_id}/confirm", summary="Confirm a payout batch and send it (finance)")
+def admin_confirm_payouts(batch_id: UUID, db: UserDb):
+    batch = _data(db.rpc("academy_payout_confirm", {"p_batch": str(batch_id)}).execute())
+    if not paystack.enabled():
+        return {**batch, "sent": None}
+    return {**batch, "sent": money.send_batch(str(batch_id))}
+
+
+@router.post("/admin/payouts/{batch_id}/cancel", summary="Cancel a batch before it is sent (finance)")
+def admin_cancel_payouts(batch_id: UUID, db: UserDb):
+    return _data(db.rpc("academy_payout_cancel", {"p_batch": str(batch_id)}).execute())
 

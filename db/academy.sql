@@ -1316,6 +1316,10 @@ create table if not exists public.coach_payout_accounts (
   created_at     timestamptz not null default now(),
   updated_at     timestamptz not null default now()
 );
+-- Week 5: whether Paystack's account name matched the coach's, and the
+-- reviewer who accepted one that didn't.
+alter table public.coach_payout_accounts add column if not exists name_match boolean;
+alter table public.coach_payout_accounts add column if not exists verified_by uuid;
 
 alter table public.coaches               enable row level security;
 alter table public.coach_availability    enable row level security;
@@ -1343,7 +1347,7 @@ revoke all on public.coaches, public.coach_availability, public.coach_time_off, 
   from public, anon, authenticated;
 grant select on public.coaches, public.coach_availability, public.coach_time_off to authenticated;
 -- Never the recipient code: it is Paystack's handle for sending money.
-grant select (profile_id, provider, bank_name, account_last4, account_name, verified_at)
+grant select (profile_id, provider, bank_name, account_last4, account_name, verified_at, name_match)
   on public.coach_payout_accounts to authenticated;
 
 -- -----------------------------------------------------------------------------
@@ -1546,6 +1550,7 @@ returns jsonb language sql stable security definer set search_path = public, ext
   select (to_jsonb(c) - 'reviewed_by')
     || jsonb_build_object(
          'missing', to_jsonb(private.ac_listing_missing(c.profile_id)),
+         'display_name', (select display_name from profiles where id = c.profile_id),
          'timezone', m.timezone,
          'min_price_minor', ac.min_price_minor,
          'payments_on', coalesce(ac.payments_on, false),
@@ -1560,7 +1565,8 @@ returns jsonb language sql stable security definer set search_path = public, ext
                                  from coach_time_off t where t.coach_id = c.profile_id and upper(t.during) > now()),
                               '[]'::jsonb),
          'payout_account', (select jsonb_build_object('bank_name', a.bank_name, 'account_last4', a.account_last4,
-                                                      'account_name', a.account_name, 'verified', a.verified_at is not null)
+                                                      'account_name', a.account_name, 'verified', a.verified_at is not null,
+                                                      'name_match', a.name_match)
                               from coach_payout_accounts a where a.profile_id = c.profile_id))
     from coaches c
     join academy_members m on m.profile_id = c.profile_id
@@ -1858,7 +1864,8 @@ returns jsonb language sql stable security definer set search_path = public, ext
          'fide', (select to_jsonb(f) from linked_ratings l join private.fide_players f on f.fide_id::text = l.external_id
                    where l.profile_id = c.profile_id and l.system = 'fide'),
          'payout_account', (select jsonb_build_object('bank_name', a.bank_name, 'account_last4', a.account_last4,
-                                                      'account_name', a.account_name, 'verified', a.verified_at is not null)
+                                                      'account_name', a.account_name, 'verified', a.verified_at is not null,
+                                                      'name_match', a.name_match)
                               from coach_payout_accounts a where a.profile_id = c.profile_id))
     from coaches c
     join profiles p on p.id = c.profile_id
@@ -3092,6 +3099,762 @@ grant execute on function public.academy_decide_dispute(uuid, text, int, text) t
 
 
 -- =============================================================================
+-- Refunds to card, payouts, reminders and the academy tick (week 5)
+-- =============================================================================
+-- Paystack is called only by the API. The database prepares each step (and
+-- moves the money in the ledger), the API calls Paystack, and reports back
+-- through signed ac-* kinds. A step that never reports back is retried by the
+-- tick with the same references, and Paystack refuses a duplicate reference,
+-- so a retry can't pay twice.
+
+alter table public.lessons add column if not exists reminded_24_at timestamptz;
+alter table public.lessons add column if not exists reminded_1_at timestamptz;
+alter table public.payments add column if not exists refunded_minor bigint not null default 0;
+-- -----------------------------------------------------------------------------
+-- Refunds to card (spec §3.7, §4.2 step 4)
+-- -----------------------------------------------------------------------------
+create table if not exists private.academy_refunds (
+  id                 uuid primary key default gen_random_uuid(),
+  payment_id         uuid not null references public.payments(id),
+  lesson_id          uuid references public.lessons(id) on delete set null,
+  amount_minor       bigint not null check (amount_minor > 0),
+  currency           text not null,
+  -- pending: in refunds_in_flight, not yet accepted by Paystack;
+  -- sent: Paystack has it; processed / failed: settled either way.
+  status             text not null default 'pending' check (status in ('pending', 'sent', 'processed', 'failed')),
+  provider_refund_id text,
+  requested_by       uuid,
+  failure            text,
+  created_at         timestamptz not null default now(),
+  sent_at            timestamptz,
+  settled_at         timestamptz
+);
+create index if not exists academy_refunds_open on private.academy_refunds (status, created_at)
+  where status in ('pending', 'sent');
+revoke all on private.academy_refunds from public, anon, authenticated;
+
+-- Support refunds a disputed lesson to the card it was paid with. What was
+-- paid by card goes to refunds_in_flight until Paystack confirms; any part
+-- paid by credit goes straight back to credit. Returns what the API sends to
+-- Paystack, or null when nothing was paid by card.
+create or replace function public.academy_refund_to_card(p_lesson uuid, p_note text default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  l    public.lessons;
+  p    public.payments;
+  held bigint;
+  card bigint;
+  r    private.academy_refunds;
+begin
+  select * into l from lessons where id = p_lesson for update;
+  if l.id is null then
+    perform private.ac_fail(404, 'not_found', 'No such lesson.');
+  end if;
+  if not private.academy_is('support', l.country) then
+    perform private.ac_fail(403, 'staff_only', 'Only academy support for this country can decide this.');
+  end if;
+  if auth.uid() in (l.coach_id, l.student_id) then
+    perform private.ac_fail(403, 'own_claim', 'Someone else has to decide your own lesson.');
+  end if;
+  if l.status <> 'disputed' then
+    perform private.ac_fail(409, 'not_disputed', 'That lesson isn''t in dispute.');
+  end if;
+  select * into p from payments where id = l.payment_id;
+  if p.id is null or p.provider <> 'paystack' or p.status <> 'success' then
+    perform private.ac_fail(409, 'not_card_paid', 'This lesson wasn''t paid by card. Refund it to credit.');
+  end if;
+  held := private.ac_escrow(l.id, l.currency);
+  card := least(held, p.charge_minor - p.refunded_minor);
+  if card <= 0 then
+    perform private.ac_fail(409, 'not_card_paid', 'Nothing paid by card is left to refund.');
+  end if;
+  perform private.ac_post(l.currency, 'refund to card started', jsonb_build_array(
+    jsonb_build_object('kind', 'escrow', 'owner', l.id, 'amount', card),
+    jsonb_build_object('kind', 'refunds_in_flight', 'owner', null, 'amount', -card)), l.id, p.id);
+  if held > card then
+    perform private.ac_refund_credit(l.id, null, 'refund: the part paid by credit back to credit', held - card);
+  end if;
+  update payments set refunded_minor = refunded_minor + card where id = p.id;
+  update lessons set status = 'refunded', settled_at = now(), dispute_decided_by = auth.uid(),
+                     dispute_outcome = 'refund_card' where id = l.id;
+  insert into private.academy_refunds (payment_id, lesson_id, amount_minor, currency, requested_by)
+  values (p.id, l.id, card, l.currency, auth.uid()) returning * into r;
+  perform private.ac_audit('lesson.dispute', 'lesson', l.id::text, jsonb_build_object('status', l.status),
+                           jsonb_build_object('outcome', 'refund_card', 'amount_minor', card, 'note', p_note));
+  return jsonb_build_object('refund_id', r.id, 'reference', p.reference, 'amount_minor', card, 'currency', l.currency);
+end $$;
+
+-- {refund_id, provider_refund_id}: Paystack accepted the refund.
+create or replace function private.ac_refund_started(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+begin
+  update private.academy_refunds
+     set status = 'sent', provider_refund_id = coalesce(body ->> 'provider_refund_id', provider_refund_id), sent_at = now()
+   where id = (body ->> 'refund_id')::uuid and status = 'pending';
+  return jsonb_build_object('updated', found);
+end $$;
+
+-- {refund_id | provider_refund_id, status: processed|failed, reason}: settled.
+-- Processed: the money left our Paystack balance. Failed: it comes back as the
+-- student's credit, so nobody is left out of pocket, and support is told.
+create or replace function private.ac_refund_result(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  r private.academy_refunds;
+  p public.payments;
+  st text := body ->> 'status';
+begin
+  select * into r from private.academy_refunds
+   where (id::text = body ->> 'refund_id' or provider_refund_id = body ->> 'provider_refund_id')
+   for update;
+  if r.id is null then
+    return jsonb_build_object('updated', false, 'reason', 'unknown refund');
+  end if;
+  if r.status in ('processed', 'failed') then
+    return jsonb_build_object('updated', false, 'status', r.status);
+  end if;
+  if st = 'processed' then
+    perform private.ac_post(r.currency, 'refund to card confirmed', jsonb_build_array(
+      jsonb_build_object('kind', 'refunds_in_flight', 'owner', null, 'amount', r.amount_minor),
+      jsonb_build_object('kind', 'provider_clearing', 'owner', null, 'amount', -r.amount_minor)), r.lesson_id, r.payment_id);
+    update private.academy_refunds set status = 'processed', settled_at = now() where id = r.id;
+    update payments set status = case when refunded_minor >= charge_minor then 'refunded' else 'refunded_part' end
+     where id = r.payment_id returning * into p;
+    insert into private.mail_outbox (kind, to_user, data)
+    values ('academy-refund', p.payer_id, jsonb_build_object('amount_minor', r.amount_minor, 'currency', r.currency,
+                                                             'reference', p.reference, 'to', 'card'));
+  elsif st = 'failed' then
+    select * into p from payments where id = r.payment_id;
+    perform private.ac_post(r.currency, 'refund to card failed: to the student''s credit', jsonb_build_array(
+      jsonb_build_object('kind', 'refunds_in_flight', 'owner', null, 'amount', r.amount_minor),
+      jsonb_build_object('kind', 'student_credit', 'owner', p.payer_id, 'amount', -r.amount_minor)), r.lesson_id, r.payment_id);
+    update private.academy_refunds set status = 'failed', settled_at = now(), failure = left(body ->> 'reason', 500)
+     where id = r.id;
+    update payments set refunded_minor = greatest(refunded_minor - r.amount_minor, 0) where id = r.payment_id;
+    perform private.ac_audit('refund.failed', 'lesson', coalesce(r.lesson_id::text, r.payment_id::text), null,
+                             jsonb_build_object('amount_minor', r.amount_minor, 'reason', body ->> 'reason'));
+    insert into private.mail_outbox (kind, to_user, data)
+    values ('academy-refund', p.payer_id, jsonb_build_object('amount_minor', r.amount_minor, 'currency', r.currency,
+                                                             'reference', p.reference, 'to', 'credit'));
+  else
+    return jsonb_build_object('updated', false, 'status', r.status);
+  end if;
+  return jsonb_build_object('updated', true, 'status', st);
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- Payout accounts (spec §4.1: resolve, match the name, a transfer recipient)
+-- -----------------------------------------------------------------------------
+-- {by, bank_code, bank_name, last4, account_name, recipient_code, name_match}:
+-- the API resolved the account with Paystack and made the recipient. The full
+-- number never reaches the database. A name that matches the coach's is
+-- verified at once; one that doesn't waits for a reviewer.
+create or replace function private.ac_payout_account(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me  uuid := (body ->> 'by')::uuid;
+  ok  boolean := coalesce((body ->> 'name_match')::boolean, false);
+begin
+  if not exists (select 1 from coaches where profile_id = me and status <> 'removed') then
+    perform private.ac_fail(404, 'not_coach', 'Start a coach application first.');
+  end if;
+  if coalesce(body ->> 'recipient_code', '') !~ '^RCP_[A-Za-z0-9]{4,40}$' or coalesce(body ->> 'last4', '') !~ '^[0-9]{4}$' then
+    perform private.ac_fail(400, 'invalid_account', 'That account couldn''t be set up.');
+  end if;
+  insert into coach_payout_accounts (profile_id, bank_code, bank_name, account_last4, account_name, recipient_code,
+                                     name_match, verified_at, verified_by)
+  values (me, body ->> 'bank_code', left(body ->> 'bank_name', 120), body ->> 'last4', left(body ->> 'account_name', 120),
+          body ->> 'recipient_code', ok, case when ok then now() end, null)
+  on conflict (profile_id) do update
+     set bank_code = excluded.bank_code, bank_name = excluded.bank_name, account_last4 = excluded.account_last4,
+         account_name = excluded.account_name, recipient_code = excluded.recipient_code,
+         name_match = excluded.name_match, verified_at = excluded.verified_at, verified_by = null;
+  perform private.ac_audit('coach.payout_account', 'coach', me::text, null,
+                           jsonb_build_object('bank_code', body ->> 'bank_code', 'last4', body ->> 'last4',
+                                              'name_match', ok));
+  return private.ac_coach_self(me);
+end $$;
+
+-- A reviewer accepts an account whose name didn't match (a business name, a
+-- middle name), having checked it against the ID.
+create or replace function public.academy_accept_payout_account(p_coach uuid)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  cty text;
+begin
+  select m.country into cty from academy_members m where m.profile_id = p_coach;
+  if not private.academy_is('reviewer', cty) then
+    perform private.ac_fail(403, 'staff_only', 'Only reviewers for this coach''s country can do this.');
+  end if;
+  if auth.uid() = p_coach then
+    perform private.ac_fail(403, 'own_claim', 'Someone else has to check your own account.');
+  end if;
+  update coach_payout_accounts set verified_at = now(), verified_by = auth.uid()
+   where profile_id = p_coach and verified_at is null;
+  if not found then
+    perform private.ac_fail(409, 'nothing_to_accept', 'There''s no account waiting for a check.');
+  end if;
+  perform private.ac_audit('coach.payout_account_accepted', 'coach', p_coach::text, null, null);
+  return private.ac_coach_review_row(p_coach);
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- Payouts (spec §3.7, §4.2 step 5, §7 payout safety)
+-- -----------------------------------------------------------------------------
+create table if not exists public.payout_batches (
+  id           uuid primary key default gen_random_uuid(),
+  country      text not null,
+  currency     text not null,
+  -- built: waiting for finance; confirmed: to send; sending: claimed and
+  -- posted, Paystack not yet confirmed it took them; sent; cancelled.
+  status       text not null default 'built' check (status in ('built', 'confirmed', 'sending', 'sent', 'cancelled')),
+  total_minor  bigint not null default 0,
+  payouts_n    int not null default 0,
+  built_at     timestamptz not null default now(),
+  confirmed_by uuid,
+  confirmed_at timestamptz,
+  sent_at      timestamptz,
+  last_error   text
+);
+create unique index if not exists payout_batches_one_open on public.payout_batches (country)
+  where status in ('built', 'confirmed', 'sending');
+
+create table if not exists public.payouts (
+  id            uuid primary key default gen_random_uuid(),
+  batch_id      uuid references public.payout_batches(id),
+  coach_id      uuid not null references public.coaches(profile_id),
+  amount_minor  bigint not null check (amount_minor > 0),
+  currency      text not null,
+  reference     text unique not null,
+  recipient_code text not null,
+  transfer_code text,
+  status        text not null default 'queued' check (status in ('queued', 'pending', 'success', 'failed', 'reversed', 'cancelled')),
+  fee_minor     bigint not null default 0,
+  failure       text,
+  created_at    timestamptz not null default now(),
+  settled_at    timestamptz
+);
+create index if not exists payouts_coach on public.payouts (coach_id, created_at desc);
+create index if not exists payouts_open on public.payouts (status, created_at) where status = 'pending';
+
+alter table public.payout_batches enable row level security;
+alter table public.payouts enable row level security;
+drop policy if exists payout_batches_read on public.payout_batches;
+create policy payout_batches_read on public.payout_batches
+  for select to authenticated using (private.academy_is('finance', country));
+drop policy if exists payouts_read on public.payouts;
+create policy payouts_read on public.payouts
+  for select to authenticated
+  using (coach_id = auth.uid()
+         or private.academy_is('finance', (select country from academy_members where profile_id = coach_id)));
+revoke all on public.payout_batches, public.payouts from public, anon, authenticated;
+grant select on public.payout_batches to authenticated;
+grant select (id, batch_id, coach_id, amount_minor, currency, reference, status, fee_minor, failure, created_at, settled_at)
+  on public.payouts to authenticated;
+
+-- What a coach can be paid now: their whole balance, if it reaches the
+-- country's floor, they have a verified account, and none of their lessons
+-- from the last 7 days is in dispute.
+create or replace function private.ac_payable(p_country text)
+returns table (coach_id uuid, amount bigint, currency text, recipient_code text)
+language sql stable security definer set search_path = public, extensions as $$
+  select c.profile_id, -private.ac_balance('coach_payable', c.profile_id, ac.currency), ac.currency, a.recipient_code
+    from coaches c
+    join academy_members m on m.profile_id = c.profile_id and m.country = p_country
+    join academy_countries ac on ac.code = p_country
+    join coach_payout_accounts a on a.profile_id = c.profile_id and a.verified_at is not null and a.recipient_code is not null
+   where -private.ac_balance('coach_payable', c.profile_id, ac.currency) >= greatest(ac.payout_min_minor, 1)
+     and not exists (select 1 from lessons l where l.coach_id = c.profile_id and l.status = 'disputed'
+                      and upper(l.during) > now() - interval '7 days')
+     and not exists (select 1 from payouts p where p.coach_id = c.profile_id and p.status in ('queued', 'pending'))
+$$;
+
+-- Build one batch per country whose payouts are on and that has no batch
+-- open. {country?}: one country (finance's "build now"); none: every one.
+-- Returns the batches built, and those to send now (auto-confirmed).
+create or replace function private.ac_payout_build(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  c     public.academy_countries;
+  b     public.payout_batches;
+  built jsonb := '[]'::jsonb;
+begin
+  for c in select * from academy_countries
+            where payouts_on and (body ->> 'country' is null or code = body ->> 'country') loop
+    continue when exists (select 1 from payout_batches where country = c.code and status in ('built', 'confirmed', 'sending'));
+    continue when not exists (select 1 from private.ac_payable(c.code));
+    insert into payout_batches (country, currency, status, confirmed_at)
+    values (c.code, c.currency,
+            case when coalesce((c.services ->> 'payout_confirm')::boolean, true) then 'built' else 'confirmed' end,
+            case when coalesce((c.services ->> 'payout_confirm')::boolean, true) then null else now() end)
+    returning * into b;
+    insert into payouts (batch_id, coach_id, amount_minor, currency, reference, recipient_code)
+    select b.id, x.coach_id, x.amount, x.currency, 'OCHP-' || upper(encode(extensions.gen_random_bytes(8), 'hex')),
+           x.recipient_code
+      from private.ac_payable(c.code) x;
+    update payout_batches
+       set total_minor = (select coalesce(sum(amount_minor), 0) from payouts where batch_id = b.id),
+           payouts_n = (select count(*) from payouts where batch_id = b.id)
+     where id = b.id returning * into b;
+    built := built || jsonb_build_object('id', b.id, 'country', b.country, 'status', b.status,
+                                         'total_minor', b.total_minor, 'payouts', b.payouts_n);
+  end loop;
+  return jsonb_build_object('built', built);
+end $$;
+
+-- Finance confirms a built batch (the first four, and any while the country's
+-- payout_confirm is on). Sending follows at once from the API.
+create or replace function public.academy_payout_confirm(p_batch uuid)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  b public.payout_batches;
+begin
+  select * into b from payout_batches where id = p_batch for update;
+  if b.id is null then
+    perform private.ac_fail(404, 'not_found', 'No such batch.');
+  end if;
+  if not private.academy_is('finance', b.country) then
+    perform private.ac_fail(403, 'staff_only', 'Only academy finance can confirm payouts.');
+  end if;
+  if b.status <> 'built' then
+    perform private.ac_fail(409, 'not_built', 'That batch isn''t waiting for confirmation.');
+  end if;
+  update payout_batches set status = 'confirmed', confirmed_by = auth.uid(), confirmed_at = now()
+   where id = b.id returning * into b;
+  perform private.ac_audit('payouts.confirm', 'payout_batch', b.id::text, null,
+                           jsonb_build_object('total_minor', b.total_minor, 'payouts', b.payouts_n));
+  return to_jsonb(b);
+end $$;
+
+-- Finance cancels a batch nothing has been sent from. Its coaches keep their
+-- balances and are picked up by the next batch.
+create or replace function public.academy_payout_cancel(p_batch uuid, p_note text default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  b public.payout_batches;
+begin
+  select * into b from payout_batches where id = p_batch for update;
+  if b.id is null then
+    perform private.ac_fail(404, 'not_found', 'No such batch.');
+  end if;
+  if not private.academy_is('finance', b.country) then
+    perform private.ac_fail(403, 'staff_only', 'Only academy finance can cancel payouts.');
+  end if;
+  if b.status not in ('built', 'confirmed') then
+    perform private.ac_fail(409, 'already_sent', 'That batch has gone to Paystack and can''t be cancelled here.');
+  end if;
+  update payouts set status = 'cancelled', settled_at = now() where batch_id = b.id;
+  update payout_batches set status = 'cancelled' where id = b.id returning * into b;
+  perform private.ac_audit('payouts.cancel', 'payout_batch', b.id::text, null, jsonb_build_object('note', p_note));
+  return to_jsonb(b);
+end $$;
+
+-- {batch}: claim a confirmed batch to send (or one already sending, for a
+-- retry). The first claim takes each payout out of the coach's balance;
+-- a retry posts nothing and returns the same references.
+create or replace function private.ac_payout_claim(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  b public.payout_batches;
+  p public.payouts;
+begin
+  select * into b from payout_batches where id = (body ->> 'batch')::uuid for update;
+  if b.id is null or b.status not in ('confirmed', 'sending') then
+    return jsonb_build_object('transfers', '[]'::jsonb, 'status', b.status);
+  end if;
+  if b.status = 'confirmed' then
+    for p in select * from payouts where batch_id = b.id and status = 'queued' loop
+      -- A balance that shrank since the batch was built (it can't, today, but
+      -- a later correction could) sends what is there, or nothing.
+      if -private.ac_balance('coach_payable', p.coach_id, p.currency) < p.amount_minor then
+        update payouts set status = 'cancelled', failure = 'balance changed before sending', settled_at = now()
+         where id = p.id;
+        continue;
+      end if;
+      perform private.ac_post(p.currency, 'payout sent to the coach''s bank', jsonb_build_array(
+        jsonb_build_object('kind', 'coach_payable', 'owner', p.coach_id, 'amount', p.amount_minor),
+        jsonb_build_object('kind', 'provider_clearing', 'owner', null, 'amount', -p.amount_minor)));
+      update payouts set status = 'pending' where id = p.id;
+    end loop;
+    update payout_batches set status = 'sending' where id = b.id;
+  end if;
+  return jsonb_build_object('batch', b.id, 'currency', b.currency, 'transfers', coalesce((
+    select jsonb_agg(jsonb_build_object('reference', reference, 'amount', amount_minor, 'recipient', recipient_code)
+                     order by created_at)
+      from payouts where batch_id = b.id and status = 'pending' and transfer_code is null), '[]'::jsonb));
+end $$;
+
+-- {batch, transfers: [{reference, transfer_code}], error?}: Paystack took
+-- the bulk request (or refused it: the batch stays 'sending' and is retried).
+create or replace function private.ac_payout_sent(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  t jsonb;
+begin
+  if body ? 'error' then
+    update payout_batches set last_error = left(body ->> 'error', 500) where id = (body ->> 'batch')::uuid;
+    return jsonb_build_object('ok', false);
+  end if;
+  for t in select * from jsonb_array_elements(coalesce(body -> 'transfers', '[]'::jsonb)) loop
+    update payouts set transfer_code = coalesce(t ->> 'transfer_code', transfer_code)
+     where reference = t ->> 'reference' and batch_id = (body ->> 'batch')::uuid;
+  end loop;
+  update payout_batches set status = 'sent', sent_at = now(), last_error = null
+   where id = (body ->> 'batch')::uuid and status = 'sending';
+  return jsonb_build_object('ok', true);
+end $$;
+
+-- {reference, status: success|failed|reversed, fee, transfer_code, reason}:
+-- what /transfer/verify said. Success books the transfer fee as our cost and
+-- emails a statement. Failed or reversed gives the coach their balance back.
+create or replace function private.ac_payout_result(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  p   public.payouts;
+  st  text := body ->> 'status';
+  fee bigint := greatest(coalesce((body ->> 'fee')::bigint, 0), 0);
+begin
+  select * into p from payouts where reference = body ->> 'reference' for update;
+  if p.id is null then
+    return jsonb_build_object('updated', false, 'reason', 'unknown payout');
+  end if;
+  if st = 'success' and p.status = 'pending' then
+    if fee > 0 then
+      perform private.ac_post(p.currency, 'transfer fee', jsonb_build_array(
+        jsonb_build_object('kind', 'provider_fees', 'owner', null, 'amount', fee),
+        jsonb_build_object('kind', 'provider_clearing', 'owner', null, 'amount', -fee)));
+    end if;
+    update payouts set status = 'success', fee_minor = fee, settled_at = now(),
+                       transfer_code = coalesce(body ->> 'transfer_code', transfer_code)
+     where id = p.id;
+    insert into private.mail_outbox (kind, to_user, data)
+    values ('academy-payout', p.coach_id, jsonb_build_object('amount_minor', p.amount_minor, 'currency', p.currency,
+                                                             'reference', p.reference));
+    return jsonb_build_object('updated', true, 'status', 'success');
+  end if;
+  if st in ('failed', 'reversed') and p.status in ('pending', 'success') then
+    perform private.ac_post(p.currency, 'payout ' || st || ': back to the coach''s balance', jsonb_build_array(
+      jsonb_build_object('kind', 'coach_payable', 'owner', p.coach_id, 'amount', -p.amount_minor),
+      jsonb_build_object('kind', 'provider_clearing', 'owner', null, 'amount', p.amount_minor)));
+    if p.status = 'success' and p.fee_minor > 0 then
+      -- Paystack returns the fee with a reversal.
+      perform private.ac_post(p.currency, 'transfer fee returned', jsonb_build_array(
+        jsonb_build_object('kind', 'provider_fees', 'owner', null, 'amount', -p.fee_minor),
+        jsonb_build_object('kind', 'provider_clearing', 'owner', null, 'amount', p.fee_minor)));
+    end if;
+    update payouts set status = st, failure = left(coalesce(body ->> 'reason', st), 500), settled_at = now()
+     where id = p.id;
+    perform private.ac_audit('payout.' || st, 'payout', p.id::text, null,
+                             jsonb_build_object('reason', body ->> 'reason', 'amount_minor', p.amount_minor));
+    return jsonb_build_object('updated', true, 'status', st);
+  end if;
+  return jsonb_build_object('updated', false, 'status', p.status);
+end $$;
+
+-- Finance's view of money: open and recent batches with their payouts,
+-- refunds in flight, and the books' totals by kind of account.
+create or replace function public.academy_money(p_country text default 'NG')
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+declare
+  cur text;
+begin
+  if not private.academy_is('finance', p_country) then
+    perform private.ac_fail(403, 'staff_only', 'Only academy finance can see this.');
+  end if;
+  select currency into cur from academy_countries where code = p_country;
+  return jsonb_build_object(
+    'country', p_country, 'currency', cur,
+    'payable_now', (select coalesce(sum(amount), 0) from private.ac_payable(p_country)),
+    'coaches_payable_now', (select count(*) from private.ac_payable(p_country)),
+    'batches', coalesce((select jsonb_agg(jsonb_build_object(
+        'id', b.id, 'status', b.status, 'total_minor', b.total_minor, 'payouts_n', b.payouts_n,
+        'built_at', b.built_at, 'confirmed_at', b.confirmed_at, 'sent_at', b.sent_at, 'last_error', b.last_error,
+        'payouts', (select coalesce(jsonb_agg(jsonb_build_object(
+                       'id', p.id, 'reference', p.reference, 'amount_minor', p.amount_minor, 'status', p.status,
+                       'fee_minor', p.fee_minor, 'failure', p.failure,
+                       'coach', (select jsonb_build_object('username', pr.username, 'display_name', pr.display_name)
+                                   from profiles pr where pr.id = p.coach_id),
+                       'account', (select jsonb_build_object('bank_name', a.bank_name, 'last4', a.account_last4,
+                                                              'account_name', a.account_name)
+                                     from coach_payout_accounts a where a.profile_id = p.coach_id))
+                     order by p.amount_minor desc), '[]'::jsonb)
+                      from payouts p where p.batch_id = b.id))
+      order by b.built_at desc)
+      from (select * from payout_batches where country = p_country order by built_at desc limit 12) b), '[]'::jsonb),
+    'refunds', coalesce((select jsonb_agg(jsonb_build_object('id', r.id, 'amount_minor', r.amount_minor,
+                                                            'status', r.status, 'created_at', r.created_at,
+                                                            'failure', r.failure) order by r.created_at desc)
+      from (select r.* from private.academy_refunds r join payments p on p.id = r.payment_id
+             where p.country = p_country order by r.created_at desc limit 20) r), '[]'::jsonb),
+    'accounts', coalesce((select jsonb_object_agg(kind, total) from (
+        select a.kind, -sum(e.amount_minor) as total
+          from private.ledger_entries e join private.ledger_accounts a on a.id = e.account_id
+         where a.currency = cur group by a.kind) t), '{}'::jsonb),
+    'books_balance', (select coalesce(sum(amount_minor), 0) from private.ledger_entries));
+end $$;
+
+-- A coach's own payouts.
+create or replace function public.academy_my_payouts()
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(jsonb_agg(jsonb_build_object('reference', reference, 'amount_minor', amount_minor,
+                                               'currency', currency, 'status', status, 'failure', failure,
+                                               'created_at', created_at, 'settled_at', settled_at)
+                            order by created_at desc), '[]'::jsonb)
+    from (select * from payouts where coach_id = auth.uid() and status <> 'cancelled'
+           order by created_at desc limit 50) p
+$$;
+
+-- -----------------------------------------------------------------------------
+-- Reminders (24 hours and 1 hour before, to both sides)
+-- -----------------------------------------------------------------------------
+create or replace function private.ac_tick_reminders(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  l    public.lessons;
+  n    int := 0;
+  ahead text;
+begin
+  for l in select * from lessons
+            where status = 'booked' and lower(during) > now()
+              and ((reminded_24_at is null and lower(during) <= now() + interval '24 hours'
+                    and lower(during) > now() + interval '2 hours')
+                   or (reminded_1_at is null and lower(during) <= now() + interval '1 hour'))
+            order by lower(during) limit 200 for update skip locked loop
+    ahead := case when lower(l.during) <= now() + interval '1 hour' then '1h' else '24h' end;
+    insert into private.mail_outbox (kind, to_user, data)
+    select 'academy-reminder', who.id,
+           jsonb_build_object('lead', ahead, 'starts_at', lower(l.during), 'minutes', l.minutes, 'kind', l.kind,
+                              'timezone', (select timezone from academy_members where profile_id = who.id),
+                              'role', who.role,
+                              'with', (select coalesce(display_name, username) from profiles where id = who.other),
+                              'has_link', l.video_link is not null)
+      from (values (l.student_id, 'student', l.coach_id), (l.coach_id, 'coach', l.student_id)) as who(id, role, other);
+    if ahead = '1h' then
+      update lessons set reminded_1_at = now(), reminded_24_at = coalesce(reminded_24_at, now()) where id = l.id;
+    else
+      update lessons set reminded_24_at = now() where id = l.id;
+    end if;
+    n := n + 1;
+  end loop;
+  return jsonb_build_object('reminded', n);
+end $$;
+
+-- A booking confirmation to both sides, when a lesson becomes booked.
+create or replace function private.ac_booked_mail()
+returns trigger language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if new.status = 'booked' and old.status = 'held' then
+    insert into private.mail_outbox (kind, to_user, data)
+    select 'academy-booked', who.id,
+           jsonb_build_object('starts_at', lower(new.during), 'minutes', new.minutes, 'kind', new.kind,
+                              'timezone', (select timezone from academy_members where profile_id = who.id),
+                              'role', who.role, 'price_minor', new.price_minor, 'currency', new.currency,
+                              'with', (select coalesce(display_name, username) from profiles where id = who.other))
+      from (values (new.student_id, 'student', new.coach_id), (new.coach_id, 'coach', new.student_id)) as who(id, role, other);
+  end if;
+  return null;
+end $$;
+revoke all on function private.ac_booked_mail() from public, anon, authenticated;
+drop trigger if exists lessons_booked_mail on public.lessons;
+create trigger lessons_booked_mail after update of status on public.lessons
+  for each row execute function private.ac_booked_mail();
+
+-- -----------------------------------------------------------------------------
+-- The tick's other steps
+-- -----------------------------------------------------------------------------
+-- Payments still open 2 to 60 minutes after they started: the API verifies
+-- each. Older ones are marked abandoned (a late success still settles: the
+-- settler accepts abandoned, and the money becomes credit if the slot went).
+create or replace function private.ac_tick_pending(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  n int;
+begin
+  update payments set status = 'abandoned'
+   where status = 'initialized' and provider = 'paystack' and created_at < now() - interval '60 minutes';
+  get diagnostics n = row_count;
+  return jsonb_build_object('abandoned', n, 'verify', coalesce((
+    select jsonb_agg(reference) from (
+      select reference from payments
+       where status = 'initialized' and provider = 'paystack'
+         and created_at between now() - interval '60 minutes' and now() - interval '2 minutes'
+       order by created_at limit 50) x), '[]'::jsonb));
+end $$;
+
+-- What the API should chase: refunds never sent or not confirmed, payouts
+-- not confirmed after 15 minutes, batches stuck in 'sending', confirmed
+-- batches to send.
+create or replace function private.ac_tick_open(body jsonb)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select jsonb_build_object(
+    'refunds_to_send', coalesce((select jsonb_agg(jsonb_build_object('refund_id', r.id, 'reference', p.reference,
+                                                                     'amount_minor', r.amount_minor))
+                                   from private.academy_refunds r join payments p on p.id = r.payment_id
+                                  where r.status = 'pending' and r.created_at < now() - interval '2 minutes'), '[]'::jsonb),
+    'refunds_to_check', coalesce((select jsonb_agg(jsonb_build_object('refund_id', id,
+                                                                      'provider_refund_id', provider_refund_id))
+                                    from private.academy_refunds
+                                   where status = 'sent' and provider_refund_id is not null
+                                     and sent_at < now() - interval '30 minutes'), '[]'::jsonb),
+    'payouts_to_check', coalesce((select jsonb_agg(reference) from payouts
+                                   where status = 'pending' and transfer_code is not null
+                                     and created_at < now() - interval '15 minutes'), '[]'::jsonb),
+    'batches_to_send', coalesce((select jsonb_agg(id) from payout_batches
+                                  where status = 'confirmed'
+                                     or (status = 'sending' and coalesce(confirmed_at, built_at) < now() - interval '5 minutes')),
+                                '[]'::jsonb))
+$$;
+
+-- Daily: every ledger transaction balances, and the whole ledger sums to zero.
+create or replace function private.ac_tick_audit(body jsonb)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select jsonb_build_object(
+    'unbalanced_txns', (select count(*) from (select txn_id from private.ledger_entries
+                                               group by txn_id, currency having sum(amount_minor) <> 0) x),
+    'total', (select coalesce(sum(amount_minor), 0) from private.ledger_entries),
+    'refunds_in_flight', (select coalesce(sum(amount_minor), 0) from private.academy_refunds
+                           where status in ('pending', 'sent')))
+$$;
+
+-- -----------------------------------------------------------------------------
+-- Which jobs are due (spec §5). The API's tick asks, and each job it is told
+-- to run is stamped as run, so two ticks never both run it.
+-- -----------------------------------------------------------------------------
+create table if not exists private.academy_jobs (
+  name     text primary key,
+  last_run timestamptz
+);
+revoke all on private.academy_jobs from public, anon, authenticated;
+
+create table if not exists private.academy_tick_settings (
+  id        int primary key default 1 check (id = 1),
+  enabled   boolean not null default false,
+  tick_url  text check (tick_url ~ '^https?://\S+/v1/internal/academy-tick$')
+);
+insert into private.academy_tick_settings default values on conflict do nothing;
+revoke all on private.academy_tick_settings from public, anon, authenticated;
+
+create table if not exists private.academy_kicks (
+  request_id bigint,
+  at         timestamptz not null default now()
+);
+revoke all on private.academy_kicks from public, anon, authenticated;
+
+create or replace function private.ac_tick_due(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  cadence constant jsonb := '{"holds": 60, "complete": 600, "release": 600, "reminders": 600, "pending": 300,
+                            "open": 300, "mail": 60, "audit": 86400}';
+  k     text;
+  due   text[] := '{}';
+  last  timestamptz;
+  pay   timestamptz;
+  c     public.academy_countries;
+begin
+  -- In this order: a lesson completed now can be released in the same tick,
+  -- and payouts (below) come after both.
+  for k in select unnest(array['holds', 'pending', 'complete', 'release', 'reminders', 'open', 'mail', 'audit']) loop
+    insert into private.academy_jobs (name) values (k) on conflict do nothing;
+    select last_run into last from private.academy_jobs where name = k for update;
+    if last is null or last <= now() - make_interval(secs => (cadence ->> k)::int - 5) then
+      update private.academy_jobs set last_run = now() where name = k;
+      due := due || k;
+    end if;
+  end loop;
+  -- Payouts: each country's weekday and hour, in its own time zone.
+  for c in select * from academy_countries where payouts_on loop
+    pay := (date_trunc('week', now() at time zone c.timezone)
+            + make_interval(days => (coalesce((c.services ->> 'payout_weekday')::int, 1) + 6) % 7,
+                            hours => coalesce((c.services ->> 'payout_hour')::int, 9))) at time zone c.timezone;
+    if now() >= pay then
+      insert into private.academy_jobs (name) values ('payouts:' || c.code) on conflict do nothing;
+      select last_run into last from private.academy_jobs where name = 'payouts:' || c.code for update;
+      if last is null or last < pay then
+        update private.academy_jobs set last_run = now() where name = 'payouts:' || c.code;
+        due := due || ('payouts:' || c.code);
+      end if;
+    end if;
+  end loop;
+  return jsonb_build_object('due', to_jsonb(due));
+end $$;
+
+-- Every minute from pg_cron: knock on the API when the academy tick is on.
+-- Signed like the autopilot's, with its own key, so neither can stand in for
+-- the other.
+create or replace function private.academy_kick()
+returns bigint language plpgsql security definer set search_path = public, extensions as $$
+declare
+  cfg private.academy_tick_settings;
+  b   jsonb;
+  req bigint;
+begin
+  if not pg_try_advisory_xact_lock(hashtext('ocheso:academy-kick')) then
+    return null;
+  end if;
+  select * into cfg from private.academy_tick_settings;
+  if not coalesce(cfg.enabled, false) or cfg.tick_url is null then
+    return null;
+  end if;
+  if exists (select 1 from private.academy_kicks k
+              where k.at > now() - interval '55 seconds'
+                and not exists (select 1 from net._http_response r where r.id = k.request_id)) then
+    return null;
+  end if;
+  delete from private.academy_kicks where at < now() - interval '1 day';
+  b := jsonb_build_object('kind', 'academy-tick', 'ts', extract(epoch from now())::bigint,
+                          'nonce', encode(extensions.gen_random_bytes(12), 'hex'));
+  req := net.http_post(
+    url := cfg.tick_url,
+    body := b,
+    headers := jsonb_build_object('Content-Type', 'application/json',
+                                  'X-Ocheso-Tick', encode(extensions.hmac(b::text, private.derived_key('ocheso:v1:academy-tick'), 'sha256'), 'hex')),
+    timeout_milliseconds := 60000);
+  insert into private.academy_kicks (request_id) values (req);
+  return req;
+end $$;
+
+do $$
+begin
+  if exists (select 1 from pg_available_extensions where name = 'pg_cron')
+     and exists (select 1 from pg_available_extensions where name = 'pg_net') then
+    create extension if not exists pg_cron with schema pg_catalog;
+    perform cron.schedule('ocheso-academy', '* * * * *', 'select private.academy_kick()');
+  end if;
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- Who may call what (week 5)
+-- -----------------------------------------------------------------------------
+revoke all on function private.ac_refund_started(jsonb) from public, anon, authenticated;
+revoke all on function private.ac_refund_result(jsonb) from public, anon, authenticated;
+revoke all on function private.ac_payout_account(jsonb) from public, anon, authenticated;
+revoke all on function private.ac_payable(text) from public, anon, authenticated;
+revoke all on function private.ac_payout_build(jsonb) from public, anon, authenticated;
+revoke all on function private.ac_payout_claim(jsonb) from public, anon, authenticated;
+revoke all on function private.ac_payout_sent(jsonb) from public, anon, authenticated;
+revoke all on function private.ac_payout_result(jsonb) from public, anon, authenticated;
+revoke all on function private.ac_tick_reminders(jsonb) from public, anon, authenticated;
+revoke all on function private.ac_tick_pending(jsonb) from public, anon, authenticated;
+revoke all on function private.ac_tick_open(jsonb) from public, anon, authenticated;
+revoke all on function private.ac_tick_audit(jsonb) from public, anon, authenticated;
+revoke all on function private.ac_tick_due(jsonb) from public, anon, authenticated;
+revoke all on function private.academy_kick() from public, anon, authenticated;
+revoke all on function public.academy_refund_to_card(uuid, text) from public, anon;
+revoke all on function public.academy_accept_payout_account(uuid) from public, anon;
+revoke all on function public.academy_payout_confirm(uuid) from public, anon;
+revoke all on function public.academy_payout_cancel(uuid, text) from public, anon;
+revoke all on function public.academy_money(text) from public, anon;
+revoke all on function public.academy_my_payouts() from public, anon;
+grant execute on function public.academy_refund_to_card(uuid, text) to authenticated;
+grant execute on function public.academy_accept_payout_account(uuid) to authenticated;
+grant execute on function public.academy_payout_confirm(uuid) to authenticated;
+grant execute on function public.academy_payout_cancel(uuid, text) to authenticated;
+grant execute on function public.academy_money(text) to authenticated;
+grant execute on function public.academy_my_payouts() to authenticated;
+
+
+
+-- =============================================================================
 -- The dispatcher (spec §4.3)
 -- =============================================================================
 -- Requests the API signs for the academy: Paystack settlement, payouts, link
@@ -3108,7 +3871,10 @@ declare
 begin
   if k is null or not k = any (array['ac-ping', 'ac-link-verify', 'ac-link-refresh', 'ac-fide-upsert',
                                      'ac-settle', 'ac-payment-failed', 'ac-webhook-seen',
-                                     'ac-tick-holds', 'ac-tick-complete', 'ac-tick-release']) then
+                                     'ac-tick-holds', 'ac-tick-complete', 'ac-tick-release',
+                                     'ac-refund-started', 'ac-refund-result', 'ac-payout-account', 'ac-payout-build',
+                                     'ac-payout-claim', 'ac-payout-sent', 'ac-payout-result', 'ac-tick-reminders',
+                                     'ac-tick-pending', 'ac-tick-open', 'ac-tick-audit', 'ac-tick-due']) then
     raise exception 'that request is for something else' using errcode = '28000';
   end if;
   case k
@@ -3132,6 +3898,30 @@ begin
       return private.ac_tick_complete(body);
     when 'ac-tick-release' then
       return private.ac_tick_release(body);
+    when 'ac-refund-started' then
+      return private.ac_refund_started(body);
+    when 'ac-refund-result' then
+      return private.ac_refund_result(body);
+    when 'ac-payout-account' then
+      return private.ac_payout_account(body);
+    when 'ac-payout-build' then
+      return private.ac_payout_build(body);
+    when 'ac-payout-claim' then
+      return private.ac_payout_claim(body);
+    when 'ac-payout-sent' then
+      return private.ac_payout_sent(body);
+    when 'ac-payout-result' then
+      return private.ac_payout_result(body);
+    when 'ac-tick-reminders' then
+      return private.ac_tick_reminders(body);
+    when 'ac-tick-pending' then
+      return private.ac_tick_pending(body);
+    when 'ac-tick-open' then
+      return private.ac_tick_open(body);
+    when 'ac-tick-audit' then
+      return private.ac_tick_audit(body);
+    when 'ac-tick-due' then
+      return private.ac_tick_due(body);
   end case;
 end $$;
 

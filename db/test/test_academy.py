@@ -819,4 +819,158 @@ ok, out = sql("select private.ac_post('NGN', 'bad', '[{\"kind\": \"provider_fees
 check("an unbalanced transaction is refused", not ok and "does not balance" in out, out)
 check("the books balance at the end", books_balance())
 
+# -----------------------------------------------------------------------------
+# Week 5: payout accounts, payouts, refunds to card, reminders, the tick
+# -----------------------------------------------------------------------------
+FINANCE = ADMIN  # admin holds every role, finance included
+value("update academy_countries set payouts_on = true where code = 'NG'")
+owed = balance("coach_payable", COACH)
+check("the coach has earnings waiting", int(owed) > 0, owed)
+
+
+def acct(match: bool, recipient: str = "RCP_test1234") -> str:
+    return (f"select academy_call({signed('ac-payout-account', {'by': COACH, 'bank_code': '058', 'bank_name': 'GTBank', 'last4': '1234', 'account_name': 'BOLA ADE', 'recipient_code': recipient, 'name_match': match})})")
+
+
+denied("a recipient code that isn't one is refused", acct(True, "nope"), ANON, "invalid_account")
+allowed("an account whose name doesn't match is saved unverified",
+        acct(False) + " -> 'payout_account' ->> 'verified'", ANON, "false")
+allowed("nobody can be paid to an unchecked account",
+        f"select academy_call({signed('ac-payout-build', {})}) -> 'built'", ANON, "[]")
+denied("the coach can't accept their own account", f"select academy_accept_payout_account('{COACH}')", COACH, "staff_only")
+allowed("a reviewer accepts it", f"select academy_accept_payout_account('{COACH}') -> 'payout_account' ->> 'verified'", ADMIN, "true")
+denied("nobody reads the recipient code", "select recipient_code from coach_payout_accounts", COACH)
+
+built = json.loads(allowed("the weekly batch is built",
+                           f"select academy_call({signed('ac-payout-build', {})}) -> 'built' -> 0", ANON) or "{}")
+BATCH = built.get("id", "")
+check("waiting for finance, with the whole balance", built.get("status") == "built"
+      and str(built.get("total_minor")) == owed, str(built))
+allowed("only one open batch per country", f"select academy_call({signed('ac-payout-build', {})}) -> 'built'", ANON, "[]")
+allowed("an unconfirmed batch sends nothing",
+        f"select academy_call({signed('ac-payout-claim', {'batch': BATCH})}) -> 'transfers'", ANON, "[]")
+denied("support can't confirm payouts", f"select academy_payout_confirm('{BATCH}')", SUPPORT_NG, "staff_only")
+allowed("finance confirms", f"select academy_payout_confirm('{BATCH}') ->> 'status'", FINANCE, "confirmed")
+claim = json.loads(allowed("the batch is claimed to send",
+                           f"select academy_call({signed('ac-payout-claim', {'batch': BATCH})})", ANON) or "{}")
+transfers = claim.get("transfers", [])
+check("one transfer for the balance", len(transfers) == 1 and str(transfers[0]["amount"]) == owed, str(claim))
+PREF = transfers[0]["reference"] if transfers else ""
+check("the balance leaves the coach's account", balance("coach_payable", COACH) == "0", balance("coach_payable", COACH))
+again = json.loads(allowed("a retry gets the same transfer back",
+                           f"select academy_call({signed('ac-payout-claim', {'batch': BATCH})})", ANON) or "{}")
+check("with the same reference, posted once", [t["reference"] for t in again.get("transfers", [])] == [PREF]
+      and balance("coach_payable", COACH) == "0", str(again))
+allowed("Paystack's answer is recorded", f"select academy_call({signed('ac-payout-sent', {'batch': BATCH, 'transfers': [{'reference': PREF, 'transfer_code': 'TRF_abc'}]})}) ->> 'ok'", ANON, "true")
+allowed("the batch is sent", f"select status from payout_batches where id = '{BATCH}'", FINANCE, "sent")
+denied("a sent batch can't be cancelled", f"select academy_payout_cancel('{BATCH}')", FINANCE, "already_sent")
+fees_before = int(value("select private.ac_balance('provider_fees', null, 'NGN')"))
+allowed("the transfer succeeds", f"select academy_call({signed('ac-payout-result', {'reference': PREF, 'status': 'success', 'fee': 2500})}) ->> 'status'", ANON, "success")
+check("the transfer fee is our cost", int(value("select private.ac_balance('provider_fees', null, 'NGN')")) == fees_before + 2500)
+allowed("a repeated result changes nothing", f"select academy_call({signed('ac-payout-result', {'reference': PREF, 'status': 'success', 'fee': 2500})}) ->> 'updated'", ANON, "false")
+check("the coach is emailed a statement",
+      value(f"select count(*) from private.mail_outbox where kind = 'academy-payout' and to_user = '{COACH}'") == "1")
+allowed("the coach sees the payout", "select academy_my_payouts() -> 0 ->> 'status'", COACH, "success")
+allowed("nobody else does", "select jsonb_array_length(academy_my_payouts())", PUPIL, "0")
+denied("nor the transfer code", "select transfer_code from payouts", COACH)
+check("the books balance after a payout", books_balance())
+allowed("finance sees it in the money view", "select academy_money('NG') -> 'batches' -> 0 ->> 'status'", FINANCE, "sent")
+denied("others don't", "select academy_money('NG')", SUPPORT_NG, "staff_only")
+allowed("a reversed transfer", f"select academy_call({signed('ac-payout-result', {'reference': PREF, 'status': 'reversed', 'reason': 'Account closed'})}) ->> 'status'", ANON, "reversed")
+check("gives the coach their balance back", balance("coach_payable", COACH) == owed, balance("coach_payable", COACH))
+check("and returns the fee", int(value("select private.ac_balance('provider_fees', null, 'NGN')")) == fees_before)
+check("the books balance after a reversal", books_balance())
+built2 = json.loads(value(f"select academy_call({signed('ac-payout-build', {})}) -> 'built' -> 0") or "{}")
+allowed("finance can cancel a batch before it goes", f"select academy_payout_cancel('{built2.get('id')}') ->> 'status'",
+        FINANCE, "cancelled")
+check("cancelling moves no money", balance("coach_payable", COACH) == owed and books_balance())
+
+# Refunds to card: a lesson paid by card, then disputed.
+value(f"update coaches set status = 'listed', paused_by = null where profile_id = '{COACH}'")
+
+
+def card_lesson(who: str, days: int) -> tuple[str, str]:
+    lid = json.loads(value(f"set role authenticated; set request.jwt.claim.sub = '{who}'; "
+                           f"select {hold(who, days, 10)[7:]}") or "{}").get("id", "")
+    ref = json.loads(value(f"set role authenticated; set request.jwt.claim.sub = '{who}'; "
+                           f"select academy_payment_start('{lid}')") or "{}").get("reference", "")
+    value(settle(ref, 600000, 9000))
+    return lid, ref
+
+
+booked_before = int(value("select count(*) from private.mail_outbox where kind = 'academy-booked'"))
+L5, REF5 = card_lesson(PUPIL, 12)
+check("booking emails both sides", int(value("select count(*) from private.mail_outbox where kind = 'academy-booked'"))
+      == booked_before + 2)
+
+# Reminders: an hour before, to both, once.
+value(f"update lessons set during = tstzrange(now() + interval '50 minutes', now() + interval '110 minutes') where id = '{L5}'")
+allowed("the reminder tick finds the lesson", f"select academy_call({signed('ac-tick-reminders', {})}) ->> 'reminded'",
+        ANON, "1")
+check("both sides get a reminder", value(f"select count(*) from private.mail_outbox where kind = 'academy-reminder' "
+                                         f"and data ->> 'lead' = '1h'") == "2")
+allowed("and only once", f"select academy_call({signed('ac-tick-reminders', {})}) ->> 'reminded'", ANON, "0")
+
+value(f"update lessons set during = tstzrange(now() - interval '3 hours', now() - interval '2 hours'), status = 'completed' "
+      f"where id = '{L5}'")
+allowed("the student disputes it", f"select academy_dispute_lesson('{L5}', 'The coach left after ten minutes') ->> 'status'",
+        PUPIL, "disputed")
+denied("a coach can't refund their own lesson", f"select academy_refund_to_card('{L5}')", COACH, "staff_only")
+refund = json.loads(allowed("support refunds it to the card", f"select academy_refund_to_card('{L5}')", SUPPORT_NG) or "{}")
+check("the whole price, against the original payment", refund.get("amount_minor") == 600000
+      and refund.get("reference") == REF5, str(refund))
+check("it waits in refunds in flight", balance("refunds_in_flight", None) == "600000", balance("refunds_in_flight", None))
+check("escrow is empty", balance("escrow", L5) == "0")
+check("the books balance with a refund in flight", books_balance())
+allowed("the tick chases a refund nobody sent",
+        f"select academy_call({signed('ac-tick-open', {})}) -> 'refunds_to_send'", ANON, "[]")
+value(f"update private.academy_refunds set created_at = now() - interval '5 minutes' where id = '{refund.get('refund_id')}'")
+allowed("after two minutes", f"select academy_call({signed('ac-tick-open', {})}) -> 'refunds_to_send' -> 0 ->> 'reference'",
+        ANON, REF5)
+allowed("Paystack takes it", f"select academy_call({signed('ac-refund-started', {'refund_id': refund.get('refund_id'), 'provider_refund_id': '3018284'})}) ->> 'updated'", ANON, "true")
+allowed("and confirms it", f"select academy_call({signed('ac-refund-result', {'provider_refund_id': '3018284', 'status': 'processed'})}) ->> 'status'", ANON, "processed")
+check("the refund leaves our Paystack balance", balance("refunds_in_flight", None) == "0")
+allowed("the payment reads refunded", f"select academy_payment('{REF5}') ->> 'status'", PUPIL, "refunded")
+allowed("a second confirmation changes nothing", f"select academy_call({signed('ac-refund-result', {'provider_refund_id': '3018284', 'status': 'processed'})}) ->> 'updated'", ANON, "false")
+check("the books balance after a refund", books_balance())
+
+L6, REF6 = card_lesson(PUPIL, 13)
+value(f"update lessons set during = tstzrange(now() - interval '3 hours', now() - interval '2 hours'), status = 'completed' "
+      f"where id = '{L6}'")
+value(f"set role authenticated; set request.jwt.claim.sub = '{PUPIL}'; select academy_dispute_lesson('{L6}', 'No show')")
+r6 = json.loads(value(f"set role authenticated; set request.jwt.claim.sub = '{SUPPORT_NG}'; "
+                      f"select academy_refund_to_card('{L6}')") or "{}")
+credit_before = int(balance("student_credit", PUPIL))
+allowed("a refund Paystack refuses", f"select academy_call({signed('ac-refund-result', {'refund_id': r6.get('refund_id'), 'status': 'failed', 'reason': 'Card closed'})}) ->> 'status'", ANON, "failed")
+check("becomes the student's credit", int(balance("student_credit", PUPIL)) == credit_before + 600000)
+check("the books balance after a failed refund", books_balance())
+denied("a lesson paid by credit can't go to a card",
+       f"select academy_refund_to_card('{L4}')", SUPPORT_NG, "not_disputed")
+
+# Payments left open: verified after 2 minutes, abandoned after an hour.
+L7 = json.loads(value(f"set role authenticated; set request.jwt.claim.sub = '{PUPIL2}'; select {hold(PUPIL2, 14, 10)[7:]}")
+                or "{}").get("id", "")
+REF7 = json.loads(value(f"set role authenticated; set request.jwt.claim.sub = '{PUPIL2}'; "
+                        f"select academy_payment_start('{L7}')") or "{}").get("reference", "")
+value(f"update payments set created_at = now() - interval '10 minutes' where reference = '{REF7}'")
+allowed("an open payment is verified by the tick",
+        f"select academy_call({signed('ac-tick-pending', {})}) -> 'verify' ->> 0", ANON, REF7)
+value(f"update payments set created_at = now() - interval '2 hours' where reference = '{REF7}'")
+allowed("an old one is abandoned", f"select academy_call({signed('ac-tick-pending', {})}) ->> 'abandoned'", ANON, "1")
+allowed("and a late success still settles", settle(REF7, 600000) + " ->> 'status'", ANON, "settled")
+
+# The schedule.
+due = json.loads(allowed("the first tick runs every job", f"select academy_call({signed('ac-tick-due', {})}) -> 'due'",
+                         ANON) or "[]")
+check("including this week's payouts", {"holds", "release", "audit", "payouts:NG"} <= set(due), str(due))
+check("completing before releasing, payouts last", due.index("complete") < due.index("release") < due.index("payouts:NG"),
+      str(due))
+allowed("a second tick a moment later runs none",
+        f"select academy_call({signed('ac-tick-due', {})}) -> 'due'", ANON, "[]")
+audit = json.loads(allowed("the daily audit", f"select academy_call({signed('ac-tick-audit', {})})", ANON) or "{}")
+check("finds no drift", audit.get("unbalanced_txns") == 0 and audit.get("total") == 0, str(audit))
+allowed("the kick does nothing while the tick is off", "select private.academy_kick() is null", None, "t")
+denied("a payload signed for the autopilot's tick isn't an academy request",
+       f"select academy_call({signed('sys-mail-batch', {})})", ANON)
+
 sys.exit(1 if report() else 0)

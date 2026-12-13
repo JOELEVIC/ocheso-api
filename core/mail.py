@@ -319,6 +319,68 @@ def render(message: dict) -> dict:
             ("Open Developers", f"{settings.SITE_URL}/studio/{quote(org.get('slug') or '')}/developers"),
             org.get("name"),
         )
+    if template.startswith("academy_"):
+        return _academy(template, data)
+    raise Unrenderable(f"unknown template {template!r}")
+
+
+def naira(minor: Any, currency: str = "NGN") -> str:
+    """₦8,000 or ₦8,000.50, from kobo."""
+    try:
+        amount = int(minor) / 100
+    except (TypeError, ValueError):
+        raise Unrenderable("amount missing") from None
+    sign = "₦" if currency == "NGN" else f"{currency} "
+    return f"{sign}{amount:,.0f}" if amount == int(amount) else f"{sign}{amount:,.2f}"
+
+
+def _academy(template: str, data: dict) -> dict:
+    """Ocheso Academy (docs/OCHESO_ACADEMY_SPEC.md §5): times in the reader's
+    own zone, nothing but what they need, and a link to My lessons."""
+    lessons = ("My lessons", f"{settings.SITE_URL}/academy/lessons")
+    other = data.get("with") or "your coach"
+    kind = "trial lesson" if data.get("kind") == "trial" else "lesson"
+    at = when(data.get("starts_at"), data.get("timezone"), "en") if data.get("starts_at") else ""
+    mins = data.get("minutes")
+    if template == "academy_booked":
+        if data.get("role") == "coach":
+            return _notice(f"New {kind}: {other}, {at}",
+                           [f"{other} booked a {mins}-minute {kind} with you for {at}.",
+                            "Add the video link in My lessons before you start; your student sees it 15 minutes before."],
+                           lessons, "Ocheso Academy")
+        return _notice(f"Booked: {kind} with {other}, {at}",
+                       [f"Your {mins}-minute {kind} with {other} is booked for {at}.",
+                        f"You paid {naira(data.get('price_minor'), data.get('currency') or 'NGN')}. "
+                        "Cancel at least 24 hours before and it comes back to you as credit.",
+                        "The video link appears in My lessons 15 minutes before you start."],
+                       lessons, "Ocheso Academy")
+    if template == "academy_reminder":
+        soon = "in an hour" if data.get("lead") == "1h" else "tomorrow"
+        lines = [f"Your {mins}-minute {kind} with {other} is {soon}: {at}."]
+        if data.get("role") == "coach" and not data.get("has_link"):
+            lines.append("You haven't added the video link yet. Add it in My lessons so your student can join.")
+        elif data.get("lead") == "1h":
+            lines.append("The link to join is in My lessons from 15 minutes before.")
+        return _notice(f"{kind.capitalize()} {soon}: {at}", lines, lessons, "Ocheso Academy")
+    if template == "academy_payout":
+        amount = naira(data.get("amount_minor"), data.get("currency") or "NGN")
+        return _notice(f"{amount} is on its way to your bank",
+                       [f"We've sent your Ocheso Academy earnings of {amount} to your bank account.",
+                        "Most banks show it within a few hours. "
+                        f"Reference: {data.get('reference') or '-'}."],
+                       ("Coach Studio", f"{settings.SITE_URL}/academy/coach"), "Ocheso Academy")
+    if template == "academy_refund":
+        amount = naira(data.get("amount_minor"), data.get("currency") or "NGN")
+        if data.get("to") == "card":
+            return _notice(f"Refund of {amount} confirmed",
+                           [f"We've refunded {amount} to the card or account you paid with.",
+                            "Banks usually show it within 5 to 10 working days. "
+                            f"Payment reference: {data.get('reference') or '-'}."],
+                           lessons, "Ocheso Academy")
+        return _notice(f"{amount} is now your Ocheso credit",
+                       [f"The refund to your card didn't go through, so {amount} is now credit on your account.",
+                        "It's ready to use for your next lesson, and it doesn't expire."],
+                       lessons, "Ocheso Academy")
     raise Unrenderable(f"unknown template {template!r}")
 
 

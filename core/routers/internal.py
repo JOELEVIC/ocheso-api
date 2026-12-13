@@ -23,7 +23,7 @@ from fastapi.concurrency import run_in_threadpool
 
 import autopilot
 from db import Refusal
-from tokens import BadTick, verify_tick
+from tokens import ACADEMY_TICK_LABEL, BadTick, verify_tick
 
 router = APIRouter(prefix="/v1/internal", tags=["Internal"])
 log = logging.getLogger("ocheso.tick")
@@ -41,3 +41,26 @@ async def tick(request: Request, x_ocheso_tick: Annotated[Optional[str], Header(
         raise Refusal(401, "bad tick", code="bad_tick") from None
     # Blocking I/O (PostgREST, Resend) for up to the 40 s budget: off the loop.
     return await run_in_threadpool(autopilot.run_tick)
+
+
+@router.post("/academy-tick", summary="Ocheso Academy's tick (signed by the database, spec §5)")
+async def academy_tick(request: Request,
+                       x_ocheso_tick: Annotated[Optional[str], Header(alias="X-Ocheso-Tick")] = None):
+    """private.academy_kick() every minute, with its own key: an autopilot
+    tick can't run the academy's jobs, nor the reverse."""
+    from config import settings
+
+    raw = await request.body()
+    if len(raw) > 4096:
+        raise Refusal(413, "bad tick", code="bad_tick")
+    try:
+        verify_tick(raw, x_ocheso_tick, label=ACADEMY_TICK_LABEL, kind="academy-tick")
+    except BadTick as e:
+        log.warning("academy tick refused: %s", e)
+        raise Refusal(401, "bad tick", code="bad_tick") from None
+    if not settings.ACADEMY_ENABLED:
+        return {"ok": True, "academy": "off"}
+    from academy import tick as academy_tick_runner
+
+    return await run_in_threadpool(academy_tick_runner.run_tick)
+

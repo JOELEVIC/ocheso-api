@@ -50,6 +50,7 @@ HANDOFF_SECRET = re.compile(r"^[0-9a-f]{64}$")
 PLATFORM_PREFIXES = ("ochs_", "ochp_", "oche_", "och_")
 
 TICK_LABEL = "ocheso:v1:tick"
+ACADEMY_TICK_LABEL = "ocheso:v1:academy-tick"
 IP_LABEL = "ocheso:v1:ip"
 # How far a tick's own timestamp may be from ours. pg_cron fires every 10 s
 # and pg_net posts within a second or two; 90 s allows for a slow queue
@@ -83,8 +84,8 @@ def ip_hash(ip: str, day: Optional[date] = None, secret: Optional[str] = None) -
     return hmac.new(key.encode(), f"{ip}{day.isoformat()}".encode(), hashlib.sha256).hexdigest()
 
 
-def tick_signature(body: bytes, secret: Optional[str] = None) -> str:
-    return hmac.new(derived_key(TICK_LABEL, secret).encode(), body, hashlib.sha256).hexdigest()
+def tick_signature(body: bytes, secret: Optional[str] = None, label: str = TICK_LABEL) -> str:
+    return hmac.new(derived_key(label, secret).encode(), body, hashlib.sha256).hexdigest()
 
 
 class BadTick(ValueError):
@@ -92,7 +93,7 @@ class BadTick(ValueError):
 
 
 def verify_tick(body: bytes, signature: Optional[str], now: Optional[float] = None,
-                secret: Optional[str] = None) -> dict:
+                secret: Optional[str] = None, label: str = TICK_LABEL, kind: str = "tick") -> dict:
     """The autopilot's knock (db/platforms.sql private.autopilot_kick): an HMAC
     over the RAW body bytes - never a re-serialisation, which would change the
     text being signed - compared in constant time, then kind and freshness.
@@ -101,13 +102,13 @@ def verify_tick(body: bytes, signature: Optional[str], now: Optional[float] = No
     tick would let anyone drive every tournament's clock: refuse."""
     if not (settings.REFEREE_SECRET if secret is None else secret):
         raise BadTick("the API has no signing key")
-    if not signature or not hmac.compare_digest(tick_signature(body, secret), signature.strip().lower()):
+    if not signature or not hmac.compare_digest(tick_signature(body, secret, label), signature.strip().lower()):
         raise BadTick("bad signature")
     try:
         data = json.loads(body)
     except (ValueError, UnicodeDecodeError):
         raise BadTick("not JSON") from None
-    if not isinstance(data, dict) or data.get("kind") != "tick":
+    if not isinstance(data, dict) or data.get("kind") != kind:
         raise BadTick("not a tick")
     ts = data.get("ts")
     if not isinstance(ts, (int, float)) or isinstance(ts, bool):

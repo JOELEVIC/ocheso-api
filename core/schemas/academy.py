@@ -189,7 +189,16 @@ class LessonUpdate(BaseModel):
 class DisputeDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    outcome: Literal["release", "refund", "split"]
+    outcome: Literal["release", "refund", "split", "refund_card"]
     # The student's share of a split, in basis points (5000 = half).
     student_bps: Optional[int] = Field(default=None, ge=1, le=9999)
     note: Optional[str] = Field(default=None, max_length=500)
+
+
+class PayoutAccountIn(BaseModel):
+    """A Nigerian bank account (NUBAN): sent to Paystack once, never stored."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    bank_code: str = Field(pattern=r"^[0-9A-Za-z]{2,12}$")
+    account_number: str = Field(pattern=r"^[0-9]{10}$")
