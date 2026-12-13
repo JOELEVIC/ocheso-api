@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal, Optional
 from uuid import UUID
 
@@ -202,3 +202,118 @@ class PayoutAccountIn(BaseModel):
 
     bank_code: str = Field(pattern=r"^[0-9A-Za-z]{2,12}$")
     account_number: str = Field(pattern=r"^[0-9]{10}$")
+
+
+# -----------------------------------------------------------------------------
+# Week 6: the lesson room, homework, chat, reviews, goals, content
+# -----------------------------------------------------------------------------
+FEN = r"^[pnbrqkPNBRQK1-8/]{15,90} [wb] (-|[KQkq]{1,4}) (-|[a-h][36]) [0-9]{1,3} [0-9]{1,4}$"
+
+
+class BoardIn(BaseModel):
+    """The coach's board: the position, the moves since `start_fen` (UCI)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    fen: str = Field(pattern=FEN)
+    pgn: str = Field(default="", max_length=6000)
+    orientation: Optional[Literal["white", "black"]] = None
+    start_fen: Optional[str] = Field(default=None, pattern=FEN)
+
+
+class ReviewIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rating: int = Field(ge=1, le=5)
+    text: Optional[str] = Field(default=None, max_length=500)
+
+
+class HomeworkIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lesson_id: UUID
+    kind: Literal["study", "play_rated", "position"]
+    payload: dict
+    due_at: Optional[datetime] = None
+
+
+class HomeworkSubmit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    answer: dict
+
+
+class HomeworkCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ok: bool
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class MessageIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    body: str = Field(min_length=1, max_length=2000)
+
+
+class GoalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    metric: Literal["index", "ocheso_rating", "fide_rating", "level", "first_fide_rating"]
+    target: int = Field(default=0, ge=0, le=3000)
+    deadline: date
+    pool: Optional[Literal["blitz", "rapid", "classical"]] = None
+
+
+class GuideStepIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    step: str = Field(pattern=r"^[a-z0-9-]{1,30}$")
+    done: bool
+
+
+class ArticleIn(BaseModel):
+    """An article as an editor saves it; the database checks it again."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: Optional[UUID] = None
+    country: Optional[str] = Field(default=None, pattern=r"^[A-Z]{2}$")
+    kind: Literal["news", "guide", "gopro", "page"]
+    slug: str = Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$", max_length=80)
+    title: str = Field(min_length=3, max_length=120)
+    summary: str = Field(min_length=1, max_length=160)
+    body_md: str = Field(default="", max_length=20000)
+    steps: list[dict] = Field(default_factory=list, max_length=12)
+    action: Optional[dict] = None
+
+
+class ArticleStatusIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    to: Literal["draft", "review", "published", "archived"]
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class EventIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: Optional[UUID] = None
+    country: str = Field(default="NG", pattern=r"^[A-Z]{2}$")
+    name: str = Field(min_length=3, max_length=140)
+    city: Optional[str] = Field(default=None, max_length=80)
+    starts_on: date
+    ends_on: Optional[date] = None
+    fide_rated: bool = False
+    pool: Optional[Literal["blitz", "rapid", "classical"]] = None
+    organiser: Optional[str] = Field(default=None, max_length=120)
+    url: Optional[str] = Field(default=None, pattern=r"^https://\S{4,}$", max_length=500)
+    registration_url: Optional[str] = Field(default=None, pattern=r"^https://\S{4,}$", max_length=500)
+    source: Optional[str] = Field(default=None, max_length=200)
+    status: Literal["draft", "published", "cancelled"] = "draft"
+
+
+class HideReviewIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=3, max_length=300)

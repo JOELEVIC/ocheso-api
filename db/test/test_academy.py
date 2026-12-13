@@ -16,6 +16,7 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import re
 import subprocess
 import sys
 import time
@@ -972,5 +973,163 @@ check("finds no drift", audit.get("unbalanced_txns") == 0 and audit.get("total")
 allowed("the kick does nothing while the tick is off", "select private.academy_kick() is null", None, "t")
 denied("a payload signed for the autopilot's tick isn't an academy request",
        f"select academy_call({signed('sys-mail-batch', {})})", ANON)
+
+# -----------------------------------------------------------------------------
+# Week 6: the lesson room, homework, chat, reviews, goals, content
+# -----------------------------------------------------------------------------
+L8, REF8 = card_lesson(PUPIL, 16)
+room = json.loads(allowed("the student opens the room", f"select academy_lesson_room('{L8}')", PUPIL) or "{}")
+TOPIC = room.get("topic") or ""
+check("with a lesson topic of its own", bool(re.match(r"^live:l:[0-9a-f]{32}$", TOPIC)), TOPIC)
+allowed("the coach gets the same topic", f"select academy_lesson_room('{L8}') ->> 'topic'", COACH, TOPIC)
+denied("nobody else gets into the room", f"select academy_lesson_room('{L8}')", PUPIL2, "not_found")
+START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+AFTER = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"
+denied("the student can't move the pieces", f"select academy_board_set('{L8}', {q(AFTER)}, 'e2e4')", PUPIL, "coach_only")
+denied("a broken position is refused", f"select academy_board_set('{L8}', 'rnbqkbnr/ppp/8 w - - 0 1')", COACH, "invalid_fen")
+denied("so are unreadable moves", f"select academy_board_set('{L8}', {q(AFTER)}, 'e4 e5')", COACH, "invalid_moves")
+allowed("the coach plays e4", f"select academy_board_set('{L8}', {q(AFTER)}, 'e2e4', 'white', {q(START)}) ->> 'rev'",
+        COACH, "1")
+check("and it goes out on the lesson's topic",
+      value(f"select count(*) from realtime.sent where topic = '{TOPIC}' and event = 'board' "
+            f"and payload ->> 'pgn' = 'e2e4'") == "1")
+allowed("a reload reads it back", f"select academy_lesson_room('{L8}') -> 'board' ->> 'fen'", PUPIL, AFTER)
+denied("nobody reads the boards table directly", "select 1/count(*) from lesson_boards", PUPIL)
+if value("select to_regclass('realtime.messages') is not null") == "t":
+    check("Realtime admits lesson topics",
+          value("select count(*) from pg_policies where policyname = 'ocheso_academy_live_read'") == "1")
+
+# Homework, three kinds.
+denied("the student can't set homework", f"select academy_homework_set('{L8}', 'study', '{{\"text\": \"x\"}}')", PUPIL,
+       "not_found")
+denied("a link has to be https", f"select academy_homework_set('{L8}', 'study', "
+       f"'{{\"text\": \"Read\", \"link\": \"http://x.ng/a\"}}')", COACH, "invalid_homework")
+HW1 = json.loads(allowed("the coach sets study homework", f"select academy_homework_set('{L8}', 'study', "
+                         f"'{{\"text\": \"Rook endings\", \"items\": [\"Lucena\", \"Philidor\"]}}', now() + interval '3 days')",
+                         COACH) or "{}").get("id", "")
+HW2 = json.loads(allowed("rated games", f"select academy_homework_set('{L8}', 'play_rated', "
+                         f"'{{\"pool\": \"rapid\", \"games\": 1}}')", COACH) or "{}").get("id", "")
+HW3 = json.loads(allowed("and a position", f"select academy_homework_set('{L8}', 'position', "
+                         f"'{{\"fen\": \"{START}\", \"question\": \"Best first move?\"}}')", COACH) or "{}").get("id", "")
+check("the student is emailed", value(f"select count(*) from private.mail_outbox where kind = 'academy-homework' "
+                                      f"and to_user = '{PUPIL}'") == "3")
+allowed("one step ticked isn't done", f"select academy_homework_submit('{HW1}', '{{\"items_done\": [0, 7]}}') ->> 'done_at'",
+        PUPIL, None)
+check("a step that doesn't exist is ignored",
+      value(f"select answer -> 'items_done' from homework where id = '{HW1}'") == "[0]")
+allowed("both steps ticked is done", f"select academy_homework_submit('{HW1}', '{{\"items_done\": [0, 1]}}') ->> 'done_at' is not null",
+        PUPIL, "t")
+denied("rated games can't be ticked by hand", f"select academy_homework_submit('{HW2}', '{{}}')", PUPIL, "automatic")
+denied("an answer is a move", f"select academy_homework_submit('{HW3}', '{{\"move\": \"Nf3\"}}')", PUPIL, "invalid_answer")
+allowed("the student answers the position", f"select academy_homework_submit('{HW3}', '{{\"move\": \"g1f3\"}}') -> 'answer' ->> 'move'",
+        PUPIL, "g1f3")
+allowed("the coach asks again", f"select academy_homework_check('{HW3}', false, 'Look at the centre') ->> 'coach_check'",
+        COACH, "redo")
+check("which opens it again", value(f"select done_at is null from homework where id = '{HW3}'") == "t")
+denied("nobody else sees the homework", f"select 1/count(*) from homework where id = '{HW1}'", PUPIL2)
+
+# Goals, and a rated game that ticks both off.
+denied("a goal needs a sensible target", "select academy_goal_set('ocheso_rating', 100, current_date + 60, 'rapid')",
+       PUPIL, "invalid_goal")
+denied("and a date at least a week away", "select academy_goal_set('index', 1800, current_date + 2)", PUPIL,
+       "invalid_deadline")
+GOAL = json.loads(allowed("the student aims for 1520 rapid", "select academy_goal_set('ocheso_rating', 1520, "
+                          "current_date + 60, 'rapid')", PUPIL) or "{}")
+check("starting from nothing, at 0%", (GOAL.get("progress") or {}).get("percent") == 0, str(GOAL))
+allowed("a second goal", "select academy_goal_set('first_fide_rating', 0, current_date + 365) ->> 'target'", PUPIL, "1")
+allowed("a third", "select academy_goal_set('level', 15, current_date + 200) ->> 'status'", PUPIL, "active")
+denied("but not a fourth", "select academy_goal_set('index', 2500, current_date + 300)", PUPIL, "too_many_goals")
+play(PUPIL, B2, "white")
+allowed("a rated win ticks the goal off", f"select status from goals where id = '{GOAL.get('id')}'", PUPIL, "achieved")
+check("with an email", value(f"select count(*) from private.mail_outbox where kind = 'academy-goal' and to_user = '{PUPIL}'") == "1")
+allowed("and the rated-games homework", f"select done_at is not null from homework where id = '{HW2}'", PUPIL, "t")
+allowed("Today shows the goal reached", "select academy_today() -> 'goal_reached' ->> 'status'", PUPIL, "achieved")
+allowed("and the next lesson", "select academy_today() -> 'next_lesson' ->> 'id'", PUPIL, L8)
+allowed("and the homework still open", "select academy_today() ->> 'homework_open'", PUPIL, "1")
+allowed("the coach sees nothing to check yet", "select academy_today() ->> 'to_check'", COACH, "0")
+value(f"update goals set deadline = current_date - 1 where profile_id = '{PUPIL}' and metric = 'level'")
+allowed("the tick expires a goal past its date",
+        f"select academy_call({signed('ac-tick-goals', {})}) ->> 'expired'", ANON, "1")
+denied("nobody else sees my goals", f"select 1/count(*) from goals where profile_id = '{PUPIL}'", PUPIL2)
+
+# Chat: contacts hidden until the pair's 3rd released lesson.
+denied("no chat without a lesson together", f"select academy_message_send('{PUPIL}', 'hello')", PUPIL2, "no_lessons")
+allowed("the student writes", f"select academy_message_send('{COACH}', 'Call me on 0803 123 4567 or bola@gmail.com') ->> 'body'",
+        PUPIL, "Call me on [hidden until your 3rd lesson] or [hidden until your 3rd lesson]")
+check("the number is never stored", value("select count(*) from lesson_messages where body like '%4567%' or body like '%gmail%'")
+      == "0")
+allowed("ordinary chess talk stays", f"select academy_message_send('{PUPIL}', 'See you 2027-01-11 at 18:00, 1.e4 e5') ->> 'body'",
+        COACH, "See you 2027-01-11 at 18:00, 1.e4 e5")
+allowed("both see the thread", f"select jsonb_array_length(academy_messages('{COACH}') -> 'messages')", PUPIL, "2")
+allowed("still masked", f"select academy_messages('{PUPIL}') ->> 'masked'", COACH, "true")
+denied("nobody else reads it", f"select 1/count(*) from lesson_messages where coach_id = '{COACH}' and student_id = '{PUPIL}'",
+       PUPIL2)
+allowed("the threads list it", "select academy_threads() -> 0 -> 'with' ->> 'id'", PUPIL, COACH)
+value(f"update lessons set status = 'released' where coach_id = '{COACH}' and student_id = '{PUPIL}' and kind = 'regular' "
+      f"and id in (select id from lessons where coach_id = '{COACH}' and student_id = '{PUPIL}' and kind = 'regular' "
+      f"and status in ('refunded', 'released', 'completed') limit 3)")
+if value(f"select count(*) from lessons where coach_id = '{COACH}' and student_id = '{PUPIL}' and kind = 'regular' "
+         f"and status = 'released'") >= "3":
+    allowed("after three released lessons, numbers go through",
+            f"select academy_message_send('{COACH}', 'My number: 08031234567') ->> 'body'", PUPIL, "My number: 08031234567")
+
+# Reviews.
+denied("a booked lesson can't be reviewed yet", f"select academy_review('{L8}', 5)", PUPIL, "review_closed")
+value(f"update lessons set status = 'completed', during = tstzrange(now() - interval '3 hours', now() - interval '2 hours') "
+      f"where id = '{L8}'")
+denied("the coach can't review their own lesson", f"select academy_review('{L8}', 5)", COACH, "not_found")
+denied("stars run 1 to 5", f"select academy_review('{L8}', 6)", PUPIL, "invalid_review")
+allowed("the student reviews", f"select academy_review('{L8}', 4, 'Clear and patient') ->> 'rating'", PUPIL, "4")
+allowed("it counts for the coach", f"select private.ac_coach_stats('{COACH}') ->> 'reviews_n'", None, "1")
+allowed("and shows on the storefront", f"select academy_coach_reviews({q(value(f'select username from profiles where id = {chr(39)}{COACH}{chr(39)}'))}) -> 0 ->> 'text'",
+        ANON, "Clear and patient")
+denied("only support hides a review", f"select academy_review_hide('{L8}', 'spam')", COACH, "staff_only")
+allowed("support hides it", f"select academy_review_hide('{L8}', 'Contact details') ->> 'hidden'", SUPPORT_NG, "true")
+allowed("then it stops counting", f"select private.ac_coach_stats('{COACH}') ->> 'reviews_n'", None, "0")
+denied("and the student can't overwrite a hidden review", f"select 1/(case when academy_review('{L8}', 5) is null then 0 "
+       f"else (select count(*) from lesson_reviews where lesson_id = '{L8}' and rating = 5) end)", PUPIL)
+
+# Content: guides seeded for review; publishing takes a second person.
+allowed("the ten guides wait for review", "select count(*) from articles where kind = 'guide' and status = 'review'", None, "10")
+allowed("nothing unpublished is public", "select jsonb_array_length(academy_content('guide', 'NG'))", ANON, "0")
+allowed("nor readable by slug", "select academy_article('get-your-fide-id') is null", ANON, "t")
+EDITOR = SUPPORT_GH
+value(f"insert into academy_staff (user_id, role, country) values ('{EDITOR}', 'editor', 'NG') on conflict do nothing")
+denied("a player can't write content", "select academy_article_save('{\"kind\": \"news\", \"slug\": \"x-y\", \"title\": \"Hello\", \"summary\": \"s\"}')",
+       PUPIL, "staff_only")
+NEWS = json.loads(allowed("an editor writes news", "select academy_article_save('{\"kind\": \"news\", \"country\": \"NG\", "
+                          "\"slug\": \"academy-opens\", \"title\": \"The academy opens\", \"summary\": \"Lessons from February.\", "
+                          "\"body_md\": \"Hello.\"}')", EDITOR) or "{}")
+denied("bad steps are refused", "select academy_article_save('{\"kind\": \"guide\", \"slug\": \"g-1\", \"title\": \"Guide\", "
+       "\"summary\": \"s\", \"steps\": [{\"id\": \"a\", \"text\": \"x\", \"action\": {\"label\": \"Go\", \"href\": \"javascript:alert(1)\"}}]}')",
+       EDITOR, "invalid_article")
+allowed("sent for review", f"select academy_article_status('{NEWS.get('id')}', 'review') ->> 'status'", EDITOR, "review")
+denied("the author can't publish their own", f"select academy_article_status('{NEWS.get('id')}', 'published')", EDITOR,
+       "second_reviewer")
+allowed("a second staff member publishes it", f"select academy_article_status('{NEWS.get('id')}', 'published') ->> 'status'",
+        ADMIN, "published")
+allowed("now it's public", "select academy_content('news', 'NG') -> 0 ->> 'slug'", ANON, "academy-opens")
+FIDE_GUIDE = value("select id from articles where slug = 'get-your-fide-id'")
+allowed("an admin publishes a seeded guide", f"select academy_article_status('{FIDE_GUIDE}', 'published') ->> 'status'",
+        ADMIN, "published")
+check("which the audit log marks", value("select count(*) from private.academy_audit where action = 'article.published' "
+                                         "and after ->> 'self_approved' = 'false'") == "2")
+allowed("a member ticks a step", f"select academy_guide_step('{FIDE_GUIDE}', 'search', true) -> 'steps_done'", PUPIL,
+        '["search"]')
+denied("only steps that exist", f"select academy_guide_step('{FIDE_GUIDE}', 'nope', true)", PUPIL, "invalid_step")
+allowed("and sees it ticked", "select academy_article('get-your-fide-id') -> 'steps_done'", PUPIL, '["search"]')
+allowed("changing a published article sends it back to draft",
+        f"select academy_article_save('{{\"id\": \"{NEWS.get('id')}\", \"kind\": \"news\", \"country\": \"NG\", "
+        f"\"slug\": \"academy-opens\", \"title\": \"The academy opens\", \"summary\": \"Lessons from March.\"}}') ->> 'status'",
+        EDITOR, "draft")
+denied("a taken slug is refused", "select academy_article_save('{\"kind\": \"news\", \"slug\": \"academy-opens\", "
+       "\"title\": \"Again\", \"summary\": \"s\"}')", EDITOR, "slug_taken")
+EV = json.loads(allowed("an editor lists an event", "select academy_event_save('{\"name\": \"Lagos Open\", \"city\": \"Lagos\", "
+                        "\"starts_on\": \"2027-03-06\", \"ends_on\": \"2027-03-08\", \"fide_rated\": true, \"pool\": \"classical\", "
+                        "\"registration_url\": \"https://example.ng/lagos-open\", \"status\": \"published\"}')", EDITOR) or "{}")
+denied("an http link is refused", "select academy_event_save('{\"name\": \"Abuja Rapid\", \"starts_on\": \"2027-04-01\", "
+       "\"url\": \"http://x.ng\"}')", EDITOR, "invalid_event")
+allowed("anyone sees the upcoming events", "select academy_events('NG') -> 0 ->> 'name'", ANON, "Lagos Open")
+denied("nobody reads the articles table directly", "select 1/count(*) from articles", ANON)
 
 sys.exit(1 if report() else 0)

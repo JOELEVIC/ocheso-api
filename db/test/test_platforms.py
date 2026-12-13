@@ -1131,9 +1131,11 @@ check("a member against an account: nobody moves", ratings(M1, RA) == [1516, 151
 # =============================================================================
 # The live feed (C7)
 # =============================================================================
+# Every policy on realtime.messages only reads (ours, and db/academy.sql's
+# ocheso_academy_live_read for lesson boards, when that file is applied).
 check("realtime.messages lets anyone read live: topics and nobody send",
-      value("select string_agg(cmd || ' ' || array_to_string(roles, ','), ';') from pg_policies "
-            "where schemaname = 'realtime' and tablename = 'messages'") == "SELECT anon,authenticated")
+      set(value("select string_agg(cmd || ' ' || array_to_string(roles, ','), ';') from pg_policies "
+                "where schemaname = 'realtime' and tablename = 'messages'").split(";")) == {"SELECT anon,authenticated"})
 check("...the topic pattern is in the policy",
       "live:[tg]:[0-9a-f]{32}" in value("select qual from pg_policies where policyname = 'ocheso_live_read'"))
 LT = tournament(OWNER, "Live Feed Test", org=ORG, status="registration", games_watchable=False)

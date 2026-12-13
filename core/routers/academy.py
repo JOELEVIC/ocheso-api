@@ -33,7 +33,9 @@ from academy import money, paystack
 from config import settings
 from db import CallerDb, Refusal, UserDb, academy_call, rows
 from schemas.academy import (AvailabilitySlot, CoachPause, CoachReview, CoachStatusIn, CoachSubmit, CoachUpdate,
-                             CountryChange, DisputeDecision, PayoutAccountIn, DisputeIn, HoldIn, JoinIn, LessonUpdate, LinkDecision,
+                             CountryChange, DisputeDecision, PayoutAccountIn, ArticleIn, ArticleStatusIn, BoardIn,
+                             EventIn, GoalIn, GuideStepIn, HideReviewIn, HomeworkCheck, HomeworkIn, HomeworkSubmit,
+                             MessageIn, ReviewIn, DisputeIn, HoldIn, JoinIn, LessonUpdate, LinkDecision,
                              LinkIn, MemberUpdate, PayIn, RolesIn, StaffChange, TimeOffIn, WaitlistIn)
 
 log = logging.getLogger("ocheso.academy")
@@ -608,4 +610,151 @@ def admin_confirm_payouts(batch_id: UUID, db: UserDb):
 @router.post("/admin/payouts/{batch_id}/cancel", summary="Cancel a batch before it is sent (finance)")
 def admin_cancel_payouts(batch_id: UUID, db: UserDb):
     return _data(db.rpc("academy_payout_cancel", {"p_batch": str(batch_id)}).execute())
+
+
+# -----------------------------------------------------------------------------
+# The lesson room, homework, chat, reviews (week 6, spec §3.6)
+# -----------------------------------------------------------------------------
+@router.get("/lessons/{lesson_id}/live", summary="The lesson room: the lesson, its board, homework and live topic")
+def lesson_room(lesson_id: UUID, db: UserDb):
+    return _data(db.rpc("academy_lesson_room", {"p_lesson": str(lesson_id)}).execute())
+
+
+@router.put("/lessons/{lesson_id}/board", summary="The coach sets the board; both sides see it at once")
+def lesson_board(lesson_id: UUID, body: BoardIn, db: UserDb):
+    return _data(db.rpc("academy_board_set", {"p_lesson": str(lesson_id), "p_fen": body.fen, "p_pgn": body.pgn,
+                                              "p_orientation": body.orientation,
+                                              "p_start_fen": body.start_fen}).execute())
+
+
+@router.post("/lessons/{lesson_id}/review", summary="Review a lesson you took (14 days)")
+def review_lesson(lesson_id: UUID, body: ReviewIn, db: UserDb):
+    return _data(db.rpc("academy_review", {"p_lesson": str(lesson_id), "p_rating": body.rating,
+                                           "p_text": body.text}).execute())
+
+
+@router.get("/coaches/{username}/reviews", summary="A coach's visible reviews")
+def coach_reviews(username: str, db: CallerDb):
+    return _data(db.rpc("academy_coach_reviews", {"p_username": username}).execute())
+
+
+@router.get("/homework", summary="Homework you set or were set")
+def homework(db: UserDb, lesson: Optional[UUID] = None):
+    return _data(db.rpc("academy_homework", {"p_lesson": str(lesson) if lesson else None}).execute())
+
+
+@router.post("/homework", summary="Set homework after a lesson (coach)")
+def set_homework(body: HomeworkIn, db: UserDb):
+    return _data(db.rpc("academy_homework_set", {
+        "p_lesson": str(body.lesson_id), "p_kind": body.kind, "p_payload": body.payload,
+        "p_due": body.due_at.isoformat() if body.due_at else None}).execute())
+
+
+@router.post("/homework/{homework_id}/submit", summary="Hand in homework: tick steps or answer a position")
+def submit_homework(homework_id: UUID, body: HomeworkSubmit, db: UserDb):
+    return _data(db.rpc("academy_homework_submit", {"p_id": str(homework_id), "p_answer": body.answer}).execute())
+
+
+@router.post("/homework/{homework_id}/check", summary="Mark handed-in homework right, or ask again (coach)")
+def check_homework(homework_id: UUID, body: HomeworkCheck, db: UserDb):
+    return _data(db.rpc("academy_homework_check", {"p_id": str(homework_id), "p_ok": body.ok,
+                                                   "p_note": body.note}).execute())
+
+
+@router.get("/messages", summary="Everyone you can message, latest first")
+def threads(db: UserDb):
+    return _data(db.rpc("academy_threads", {}).execute())
+
+
+@router.get("/messages/{other}", summary="Your chat with a coach or student (contacts hidden until the 3rd lesson)")
+def messages(other: UUID, db: UserDb, before: Optional[int] = Query(None, ge=1)):
+    return _data(db.rpc("academy_messages", {"p_other": str(other), "p_before": before}).execute())
+
+
+@router.post("/messages/{other}", summary="Send a message")
+def send_message(other: UUID, body: MessageIn, db: UserDb):
+    return _data(db.rpc("academy_message_send", {"p_other": str(other), "p_body": body.body}).execute())
+
+
+@router.post("/admin/lessons/{lesson_id}/review/hide", summary="Hide a review that breaks the rules (support)")
+def hide_review(lesson_id: UUID, body: HideReviewIn, db: UserDb):
+    return _data(db.rpc("academy_review_hide", {"p_lesson": str(lesson_id), "p_reason": body.reason}).execute())
+
+
+# -----------------------------------------------------------------------------
+# Goals and Today (spec §3.5, §6)
+# -----------------------------------------------------------------------------
+@router.get("/today", summary="Today: next lesson, homework due, goals")
+def today(db: UserDb):
+    return _data(db.rpc("academy_today", {}).execute())
+
+
+@router.get("/goals", summary="Your goals and their progress")
+def goals(db: UserDb):
+    return _data(db.rpc("academy_goals", {}).execute())
+
+
+@router.post("/goals", summary="Set a goal (three at a time)")
+def set_goal(body: GoalIn, db: UserDb):
+    return _data(db.rpc("academy_goal_set", {"p_metric": body.metric, "p_target": body.target,
+                                             "p_deadline": body.deadline.isoformat(), "p_pool": body.pool}).execute())
+
+
+@router.delete("/goals/{goal_id}", summary="Drop a goal")
+def drop_goal(goal_id: UUID, db: UserDb):
+    return _data(db.rpc("academy_goal_drop", {"p_goal": str(goal_id)}).execute())
+
+
+# -----------------------------------------------------------------------------
+# Content and events (spec §3.9)
+# -----------------------------------------------------------------------------
+@router.get("/content", summary="Published news, guides and Go Pro, for a country")
+def content(db: CallerDb, kind: Optional[str] = Query(None, pattern="^(news|guide|gopro|page)$"),
+            country: Optional[str] = Query(None, pattern="^[A-Z]{2}$")):
+    return _data(db.rpc("academy_content", {"p_kind": kind, "p_country": country}).execute())
+
+
+@router.get("/content/{slug}", summary="One article (editors also see drafts)")
+def article(slug: str, db: CallerDb):
+    found = _data(db.rpc("academy_article", {"p_slug": slug}).execute())
+    if not found:
+        raise Refusal(404, "No such article.", code="not_found")
+    return found
+
+
+@router.post("/content/{article_id}/steps", summary="Tick a guide's step")
+def guide_step(article_id: UUID, body: GuideStepIn, db: UserDb):
+    return _data(db.rpc("academy_guide_step", {"p_article": str(article_id), "p_step": body.step,
+                                               "p_done": body.done}).execute())
+
+
+@router.get("/events", summary="Tournaments to play in a country")
+def events(db: CallerDb, country: str = Query("NG", pattern="^[A-Z]{2}$"), past: bool = False):
+    return _data(db.rpc("academy_events", {"p_country": country, "p_past": past}).execute())
+
+
+@router.get("/admin/content", summary="Articles to write and review (editors)")
+def admin_content(db: UserDb, status: Optional[str] = Query(None, pattern="^(draft|review|published|archived)$")):
+    return _data(db.rpc("academy_articles_admin", {"p_status": status}).execute())
+
+
+@router.post("/admin/content", summary="Create or change an article (editors)")
+def admin_save_article(body: ArticleIn, db: UserDb):
+    return _data(db.rpc("academy_article_save", {"p": body.model_dump(mode="json", exclude_none=True)}).execute())
+
+
+@router.post("/admin/content/{article_id}/status", summary="Send for review, publish (a second editor), archive")
+def admin_article_status(article_id: UUID, body: ArticleStatusIn, db: UserDb):
+    return _data(db.rpc("academy_article_status", {"p_id": str(article_id), "p_to": body.to,
+                                                   "p_note": body.note}).execute())
+
+
+@router.get("/admin/events", summary="Every listed event, drafts too (editors)")
+def admin_events(db: UserDb, country: str = Query("NG", pattern="^[A-Z]{2}$")):
+    return _data(db.rpc("academy_events_admin", {"p_country": country}).execute())
+
+
+@router.post("/admin/events", summary="Create or change an event (editors)")
+def admin_save_event(body: EventIn, db: UserDb):
+    return _data(db.rpc("academy_event_save", {"p": body.model_dump(mode="json", exclude_none=True)}).execute())
 

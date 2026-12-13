@@ -3744,7 +3744,7 @@ create or replace function private.ac_tick_due(body jsonb)
 returns jsonb language plpgsql security definer set search_path = public, extensions as $$
 declare
   cadence constant jsonb := '{"holds": 60, "complete": 600, "release": 600, "reminders": 600, "pending": 300,
-                            "open": 300, "mail": 60, "audit": 86400}';
+                            "open": 300, "mail": 60, "audit": 86400, "goals": 3600}';
   k     text;
   due   text[] := '{}';
   last  timestamptz;
@@ -3753,7 +3753,7 @@ declare
 begin
   -- In this order: a lesson completed now can be released in the same tick,
   -- and payouts (below) come after both.
-  for k in select unnest(array['holds', 'pending', 'complete', 'release', 'reminders', 'open', 'mail', 'audit']) loop
+  for k in select unnest(array['holds', 'pending', 'complete', 'release', 'reminders', 'goals', 'open', 'mail', 'audit']) loop
     insert into private.academy_jobs (name) values (k) on conflict do nothing;
     select last_run into last from private.academy_jobs where name = k for update;
     if last is null or last <= now() - make_interval(secs => (cadence ->> k)::int - 5) then
@@ -3855,6 +3855,1330 @@ grant execute on function public.academy_my_payouts() to authenticated;
 
 
 -- =============================================================================
+-- The lesson room, homework, chat, reviews, goals and content (week 6)
+-- =============================================================================
+
+-- -----------------------------------------------------------------------------
+-- The board (spec §3.6 Room and board)
+-- -----------------------------------------------------------------------------
+-- One random topic per lesson, `live:l:<32 hex>`, handed out only to its
+-- coach and student. A table of its own rather than private.live_topics,
+-- whose kinds platforms.sql owns.
+create table if not exists private.lesson_topics (
+  lesson_id uuid primary key references public.lessons(id) on delete cascade,
+  topic     text not null unique default encode(extensions.gen_random_bytes(16), 'hex') check (topic ~ '^[0-9a-f]{32}$')
+);
+revoke all on private.lesson_topics from public, anon, authenticated;
+
+-- `pgn` holds the moves played on the board since `start_fen`, as UCI
+-- ("e2e4 e7e5"): a teaching board isn't a game, so there is no result.
+create table if not exists public.lesson_boards (
+  lesson_id   uuid primary key references public.lessons(id) on delete cascade,
+  fen         text not null,
+  start_fen   text not null,
+  pgn         text not null default '',
+  orientation text not null default 'white' check (orientation in ('white', 'black')),
+  rev         int not null default 0,
+  updated_by  uuid,
+  updated_at  timestamptz not null default now()
+);
+alter table public.lesson_boards enable row level security;
+revoke all on public.lesson_boards from public, anon, authenticated;
+
+create or replace function private.ac_fen_ok(f text)
+returns boolean language sql immutable as $$
+  select f ~ '^([pnbrqkPNBRQK1-8]{1,8}/){7}[pnbrqkPNBRQK1-8]{1,8} [wb] (-|[KQkq]{1,4}) (-|[a-h][36]) [0-9]{1,3} [0-9]{1,4}$'
+     and (select bool_and(r) from (
+            select (select sum(case when c ~ '[1-8]' then c::int else 1 end)
+                      from regexp_split_to_table(row, '') c) = 8 as r
+              from regexp_split_to_table(split_part(f, ' ', 1), '/') row) x)
+$$;
+
+create or replace function private.ac_lesson_topic(p_lesson uuid)
+returns text language plpgsql security definer set search_path = public, extensions as $$
+declare
+  t text;
+begin
+  insert into private.lesson_topics (lesson_id) values (p_lesson) on conflict do nothing;
+  select 'live:l:' || topic into t from private.lesson_topics where lesson_id = p_lesson;
+  return t;
+end $$;
+
+-- The coach moves the pieces; both sides see it at once on the lesson's
+-- topic, and a reload reads it back from lesson_boards.
+create or replace function public.academy_board_set(p_lesson uuid, p_fen text, p_pgn text default '',
+                                                    p_orientation text default null, p_start_fen text default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  l public.lessons;
+  b public.lesson_boards;
+begin
+  select * into l from lessons where id = p_lesson;
+  if l.id is null or auth.uid() not in (l.coach_id, l.student_id) then
+    perform private.ac_fail(404, 'not_found', 'No such lesson.');
+  end if;
+  if auth.uid() <> l.coach_id then
+    perform private.ac_fail(403, 'coach_only', 'Only the coach moves the pieces.');
+  end if;
+  if l.status <> 'booked' then
+    perform private.ac_fail(409, 'not_live', 'The board is open while the lesson is booked.');
+  end if;
+  if not private.ac_fen_ok(p_fen) or (p_start_fen is not null and not private.ac_fen_ok(p_start_fen)) then
+    perform private.ac_fail(400, 'invalid_fen', 'That isn''t a position.');
+  end if;
+  if coalesce(p_pgn, '') !~ '^([a-h][1-8][a-h][1-8][qrbn]?( |$))*$' or char_length(coalesce(p_pgn, '')) > 6000 then
+    perform private.ac_fail(400, 'invalid_moves', 'Those moves can''t be read.');
+  end if;
+  if p_orientation is not null and p_orientation not in ('white', 'black') then
+    perform private.ac_fail(400, 'invalid_orientation', 'White or black.');
+  end if;
+  insert into lesson_boards (lesson_id, fen, start_fen, pgn, orientation, rev, updated_by)
+  values (l.id, p_fen, coalesce(p_start_fen, p_fen), coalesce(p_pgn, ''), coalesce(p_orientation, 'white'), 1, auth.uid())
+  on conflict (lesson_id) do update
+     set fen = excluded.fen, start_fen = coalesce(p_start_fen, lesson_boards.start_fen), pgn = excluded.pgn,
+         orientation = coalesce(p_orientation, lesson_boards.orientation), rev = lesson_boards.rev + 1,
+         updated_by = auth.uid(), updated_at = now()
+  returning * into b;
+  if to_regprocedure('realtime.send(jsonb, text, text, boolean)') is not null then
+    perform realtime.send(jsonb_build_object('fen', b.fen, 'pgn', b.pgn, 'orientation', b.orientation, 'rev', b.rev,
+                                             'start_fen', b.start_fen, 'server_now', now()),
+                          'board', private.ac_lesson_topic(l.id), true);
+  end if;
+  return jsonb_build_object('fen', b.fen, 'start_fen', b.start_fen, 'pgn', b.pgn, 'orientation', b.orientation,
+                            'rev', b.rev, 'updated_at', b.updated_at);
+end $$;
+
+-- Realtime admits anyone holding the topic, so the topic is the secret. Our
+-- own policy: platforms.sql drops and recreates ocheso_live_read each run.
+do $$
+begin
+  if to_regclass('realtime.messages') is not null then
+    execute 'drop policy if exists ocheso_academy_live_read on realtime.messages';
+    execute $p$create policy ocheso_academy_live_read on realtime.messages for select to anon, authenticated
+               using (extension = 'broadcast' and realtime.topic() ~ '^live:l:[0-9a-f]{32}$')$p$;
+  end if;
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- Homework (three kinds)
+-- -----------------------------------------------------------------------------
+create table if not exists public.homework (
+  id          uuid primary key default gen_random_uuid(),
+  lesson_id   uuid not null references public.lessons(id) on delete cascade,
+  coach_id    uuid not null references public.profiles(id) on delete cascade,
+  student_id  uuid not null references public.profiles(id) on delete cascade,
+  -- study: {text, link?, items[]}; play_rated: {pool, games};
+  -- position: {fen, question}.
+  kind        text not null check (kind in ('study', 'play_rated', 'position')),
+  payload     jsonb not null,
+  -- study: {items_done: [0, 2]}; play_rated: {games: n}; position: {move, note}.
+  answer      jsonb not null default '{}',
+  due_at      timestamptz,
+  done_at     timestamptz,
+  coach_check text check (coach_check in ('ok', 'redo')),
+  coach_note  text check (char_length(coach_note) <= 500),
+  created_at  timestamptz not null default now()
+);
+create index if not exists homework_student on public.homework (student_id, done_at, due_at);
+create index if not exists homework_coach on public.homework (coach_id, created_at desc);
+alter table public.homework enable row level security;
+drop policy if exists homework_read on public.homework;
+create policy homework_read on public.homework
+  for select to authenticated using (coach_id = auth.uid() or student_id = auth.uid());
+revoke all on public.homework from public, anon, authenticated;
+grant select on public.homework to authenticated;
+
+create or replace function private.ac_homework_json(h public.homework)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select to_jsonb(h) || jsonb_build_object(
+    'role', case when h.coach_id = auth.uid() then 'coach' else 'student' end,
+    'with', (select jsonb_build_object('username', p.username, 'display_name', p.display_name)
+               from profiles p where p.id = case when h.coach_id = auth.uid() then h.student_id else h.coach_id end),
+    'progress', case when h.kind = 'play_rated' then (
+        select count(*) from rating_history r
+         where r.profile_id = h.student_id and r.pool = h.payload ->> 'pool'
+           and r.game_id is not null and r.at >= h.created_at) end)
+$$;
+
+create or replace function public.academy_homework_set(p_lesson uuid, p_kind text, p_payload jsonb,
+                                                        p_due timestamptz default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  l public.lessons;
+  h public.homework;
+  items jsonb;
+begin
+  select * into l from lessons where id = p_lesson;
+  if l.id is null or l.coach_id is distinct from auth.uid() then
+    perform private.ac_fail(404, 'not_found', 'No such lesson of yours.');
+  end if;
+  if l.status not in ('booked', 'completed', 'released') then
+    perform private.ac_fail(409, 'not_taught', 'Homework goes with a lesson that is booked or taught.');
+  end if;
+  if (select count(*) from homework where lesson_id = l.id) >= 10 then
+    perform private.ac_fail(409, 'too_much', 'Ten pieces of homework per lesson at most.');
+  end if;
+  if p_due is not null and (p_due < now() or p_due > now() + interval '60 days') then
+    perform private.ac_fail(400, 'invalid_due', 'Set a due date within the next 60 days.');
+  end if;
+  if p_kind = 'study' then
+    items := coalesce(p_payload -> 'items', '[]'::jsonb);
+    if char_length(coalesce(p_payload ->> 'text', '')) not between 1 and 2000
+       or jsonb_typeof(items) <> 'array' or jsonb_array_length(items) > 12
+       or exists (select 1 from jsonb_array_elements(items) i
+                   where jsonb_typeof(i) <> 'string' or char_length(i #>> '{}') not between 1 and 200)
+       or (p_payload ? 'link' and (coalesce(p_payload ->> 'link', '') !~ '^https://\S{4,}$'
+                                   or char_length(p_payload ->> 'link') > 500)) then
+      perform private.ac_fail(400, 'invalid_homework', 'Say what to study (up to 2,000 characters, 12 steps, an https link).');
+    end if;
+    p_payload := jsonb_strip_nulls(jsonb_build_object('text', p_payload ->> 'text', 'link', p_payload ->> 'link',
+                                                      'items', items));
+  elsif p_kind = 'play_rated' then
+    if coalesce(p_payload ->> 'pool', '') not in ('blitz', 'rapid', 'classical')
+       or coalesce(p_payload ->> 'games', '') !~ '^[0-9]{1,2}$' or (p_payload ->> 'games')::int not between 1 and 30 then
+      perform private.ac_fail(400, 'invalid_homework', 'Choose blitz, rapid or classical, and 1 to 30 games.');
+    end if;
+    p_payload := jsonb_build_object('pool', p_payload ->> 'pool', 'games', (p_payload ->> 'games')::int);
+  elsif p_kind = 'position' then
+    if not private.ac_fen_ok(coalesce(p_payload ->> 'fen', ''))
+       or char_length(coalesce(p_payload ->> 'question', '')) not between 1 and 300 then
+      perform private.ac_fail(400, 'invalid_homework', 'Give a position and a question (up to 300 characters).');
+    end if;
+    p_payload := jsonb_build_object('fen', p_payload ->> 'fen', 'question', p_payload ->> 'question');
+  else
+    perform private.ac_fail(400, 'invalid_homework', 'Study, play rated games, or a position.');
+  end if;
+  insert into homework (lesson_id, coach_id, student_id, kind, payload, due_at)
+  values (l.id, l.coach_id, l.student_id, p_kind, p_payload, p_due) returning * into h;
+  insert into private.mail_outbox (kind, to_user, data)
+  values ('academy-homework', l.student_id,
+          jsonb_build_object('kind', p_kind, 'due_at', p_due,
+                             'timezone', (select timezone from academy_members where profile_id = l.student_id),
+                             'with', (select coalesce(display_name, username) from profiles where id = l.coach_id)));
+  return private.ac_homework_json(h);
+end $$;
+
+create or replace function public.academy_homework(p_lesson uuid default null)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(jsonb_agg(private.ac_homework_json(h)
+                            order by (h.done_at is not null), h.due_at nulls last, h.created_at desc), '[]'::jsonb)
+    from (select * from homework
+           where (coach_id = auth.uid() or student_id = auth.uid())
+             and (p_lesson is null or lesson_id = p_lesson)
+           order by created_at desc limit 200) h
+$$;
+
+-- The student hands it in: ticks study steps (done when every step is, or
+-- when there are none), or answers a position with a move.
+create or replace function public.academy_homework_submit(p_id uuid, p_answer jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  h public.homework;
+  done jsonb;
+  n int;
+begin
+  select * into h from homework where id = p_id for update;
+  if h.id is null or h.student_id is distinct from auth.uid() then
+    perform private.ac_fail(404, 'not_found', 'No such homework of yours.');
+  end if;
+  if h.kind = 'play_rated' then
+    perform private.ac_fail(409, 'automatic', 'This one ticks itself off as you play rated games.');
+  end if;
+  if h.coach_check = 'ok' then
+    perform private.ac_fail(409, 'already_checked', 'Your coach has already marked this.');
+  end if;
+  if h.kind = 'study' then
+    n := jsonb_array_length(coalesce(h.payload -> 'items', '[]'::jsonb));
+    select coalesce(jsonb_agg(distinct v order by v), '[]'::jsonb) into done
+      from jsonb_array_elements(coalesce(p_answer -> 'items_done', '[]'::jsonb)) e,
+           lateral (select (e #>> '{}')::int as v where (e #>> '{}') ~ '^[0-9]{1,2}$') x
+     where v < n;
+    update homework set answer = jsonb_build_object('items_done', done),
+                        done_at = case when jsonb_array_length(done) >= n and (n > 0 or coalesce((p_answer ->> 'done')::boolean, false))
+                                       then coalesce(done_at, now()) end
+     where id = h.id returning * into h;
+  else
+    if coalesce(p_answer ->> 'move', '') !~ '^[a-h][1-8][a-h][1-8][qrbn]?$' then
+      perform private.ac_fail(400, 'invalid_answer', 'Answer with a move on the board.');
+    end if;
+    update homework set answer = jsonb_strip_nulls(jsonb_build_object('move', p_answer ->> 'move',
+                                                                      'note', left(p_answer ->> 'note', 300))),
+                        done_at = now(), coach_check = null
+     where id = h.id returning * into h;
+  end if;
+  return private.ac_homework_json(h);
+end $$;
+
+-- The coach marks a position answer (or any homework) right, or asks again.
+create or replace function public.academy_homework_check(p_id uuid, p_ok boolean, p_note text default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  h public.homework;
+begin
+  select * into h from homework where id = p_id for update;
+  if h.id is null or h.coach_id is distinct from auth.uid() then
+    perform private.ac_fail(404, 'not_found', 'No such homework you set.');
+  end if;
+  if h.done_at is null then
+    perform private.ac_fail(409, 'not_handed_in', 'Your student hasn''t handed this in yet.');
+  end if;
+  update homework set coach_check = case when p_ok then 'ok' else 'redo' end, coach_note = left(p_note, 500),
+                      done_at = case when p_ok then done_at end
+   where id = h.id returning * into h;
+  return private.ac_homework_json(h);
+end $$;
+
+-- play_rated ticks itself off as rated games come in.
+create or replace function private.ac_homework_from_games()
+returns trigger language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if new.game_id is null then
+    return null;
+  end if;
+  update homework h set done_at = now(),
+                        answer = jsonb_build_object('games', (h.payload ->> 'games')::int)
+   where h.student_id = new.profile_id and h.kind = 'play_rated' and h.done_at is null
+     and h.payload ->> 'pool' = new.pool
+     and (select count(*) from rating_history r
+           where r.profile_id = h.student_id and r.pool = new.pool and r.game_id is not null
+             and r.at >= h.created_at) >= (h.payload ->> 'games')::int;
+  return null;
+end $$;
+drop trigger if exists rating_history_homework on public.rating_history;
+create trigger rating_history_homework after insert on public.rating_history
+  for each row execute function private.ac_homework_from_games();
+
+-- -----------------------------------------------------------------------------
+-- Chat: one thread per coach and student, contacts hidden until their 3rd
+-- released lesson (spec §3.6). The unmasked text is never stored.
+-- -----------------------------------------------------------------------------
+create table if not exists public.lesson_messages (
+  id         bigint generated always as identity primary key,
+  coach_id   uuid not null references public.profiles(id) on delete cascade,
+  student_id uuid not null references public.profiles(id) on delete cascade,
+  sender     uuid not null,
+  body       text not null check (char_length(body) between 1 and 2000),
+  created_at timestamptz not null default now(),
+  check (sender in (coach_id, student_id))
+);
+create index if not exists lesson_messages_pair on public.lesson_messages (coach_id, student_id, id desc);
+alter table public.lesson_messages enable row level security;
+drop policy if exists lesson_messages_read on public.lesson_messages;
+create policy lesson_messages_read on public.lesson_messages
+  for select to authenticated using (coach_id = auth.uid() or student_id = auth.uid());
+revoke all on public.lesson_messages from public, anon, authenticated;
+grant select on public.lesson_messages to authenticated;
+
+create or replace function private.mask_contacts_text(t text)
+returns text language sql immutable as $$
+  select regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(t,
+    -- links to WhatsApp, Telegram, Signal
+    '(https?://)?(www\.)?(wa\.me|api\.whatsapp\.com|chat\.whatsapp\.com|whatsapp\.com|t\.me|telegram\.me|telegram\.dog|signal\.me)(/\S*)?',
+    '[hidden until your 3rd lesson]', 'gi'),
+    -- email addresses, and the spelt-out "name (at) gmail (dot) com" / "name at gmail dot com"
+    '[A-Za-z0-9._%+-]+\s*(@|\(at\)|\[at\])\s*[A-Za-z0-9-]+(\s*(\.|\(dot\)|\[dot\]|\s+dot\s+)\s*[A-Za-z0-9-]+)*\s*(\.|\(dot\)|\[dot\]|\s+dot\s+)\s*[A-Za-z]{2,}',
+    '[hidden until your 3rd lesson]', 'gi'),
+    '[A-Za-z0-9._%+-]+\s+at\s+(gmail|yahoo|ymail|hotmail|outlook|live|icloud|aol|proton(mail)?)\s*(\.|\s+dot\s+)\s*[A-Za-z]{2,}(\s*(\.|\s+dot\s+)\s*[A-Za-z]{2,})?',
+    '[hidden until your 3rd lesson]', 'gi'),
+    -- phone numbers: international (+...), Nigerian (234 / 0, then 7-9, 0-1, eight digits), any 9+ digit run
+    '(\+\s*\d[\d\s().-]{6,}\d)|(\m(234|0)[\s.-]*[789][\s.-]*[01]([\s.-]*\d){8}\M)|(\d{9,})',
+    '[hidden until your 3rd lesson]', 'g'),
+    -- @handles (not the @ in an address, which is already gone)
+    '(^|[^A-Za-z0-9_])@[A-Za-z0-9_.]{2,}',
+    '\1[hidden until your 3rd lesson]', 'g'),
+    '(\[hidden until your 3rd lesson\])(\s*\[hidden until your 3rd lesson\])+', '\1', 'g')
+$$;
+
+create or replace function private.ac_pair_unmasked(p_coach uuid, p_student uuid)
+returns boolean language sql stable security definer set search_path = public, extensions as $$
+  select (select count(*) from lessons
+           where coach_id = p_coach and student_id = p_student and kind = 'regular' and status = 'released') >= 3
+$$;
+
+create or replace function private.mask_contacts()
+returns trigger language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if not private.ac_pair_unmasked(new.coach_id, new.student_id) then
+    new.body := private.mask_contacts_text(new.body);
+  end if;
+  return new;
+end $$;
+drop trigger if exists lesson_messages_mask on public.lesson_messages;
+create trigger lesson_messages_mask before insert on public.lesson_messages
+  for each row execute function private.mask_contacts();
+
+-- Which side of a pair the caller is with someone, from their lessons: the
+-- pair needs a lesson that got past the hold.
+create or replace function private.ac_pair(p_other uuid)
+returns table (coach_id uuid, student_id uuid)
+language sql stable security definer set search_path = public, extensions as $$
+  select distinct l.coach_id, l.student_id from lessons l
+   where l.status <> 'held'
+     and ((l.coach_id = auth.uid() and l.student_id = p_other) or (l.student_id = auth.uid() and l.coach_id = p_other))
+   order by 1 limit 1
+$$;
+
+create or replace function public.academy_messages(p_other uuid, p_before bigint default null)
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+declare
+  pr record;
+begin
+  select * into pr from private.ac_pair(p_other);
+  if pr.coach_id is null then
+    perform private.ac_fail(404, 'no_lessons', 'You can message someone once you have a lesson together.');
+  end if;
+  return jsonb_build_object(
+    'with', (select jsonb_build_object('id', p.id, 'username', p.username, 'display_name', p.display_name,
+                                       'avatar_url', p.avatar_url) from profiles p where p.id = p_other),
+    'masked', not private.ac_pair_unmasked(pr.coach_id, pr.student_id),
+    'messages', coalesce((select jsonb_agg(jsonb_build_object('id', m.id, 'mine', m.sender = auth.uid(),
+                                                              'body', m.body, 'at', m.created_at) order by m.id)
+                            from (select * from lesson_messages
+                                   where coach_id = pr.coach_id and student_id = pr.student_id
+                                     and (p_before is null or id < p_before)
+                                   order by id desc limit 100) m), '[]'::jsonb));
+end $$;
+
+create or replace function public.academy_message_send(p_other uuid, p_body text)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  pr record;
+  m public.lesson_messages;
+begin
+  select * into pr from private.ac_pair(p_other);
+  if pr.coach_id is null then
+    perform private.ac_fail(404, 'no_lessons', 'You can message someone once you have a lesson together.');
+  end if;
+  if char_length(btrim(coalesce(p_body, ''))) not between 1 and 2000 then
+    perform private.ac_fail(400, 'invalid_message', 'Write up to 2,000 characters.');
+  end if;
+  if (select count(*) from lesson_messages where sender = auth.uid() and created_at > now() - interval '1 minute') >= 20 then
+    perform private.ac_fail(429, 'slow_down', 'That''s a lot of messages. Wait a minute.');
+  end if;
+  insert into lesson_messages (coach_id, student_id, sender, body)
+  values (pr.coach_id, pr.student_id, auth.uid(), btrim(p_body)) returning * into m;
+  return jsonb_build_object('id', m.id, 'mine', true, 'body', m.body, 'at', m.created_at);
+end $$;
+
+-- Everyone I can message, with the latest line of each thread.
+create or replace function public.academy_threads()
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(jsonb_agg(t order by t ->> 'last_at' desc nulls last), '[]'::jsonb) from (
+    select jsonb_build_object(
+      'with', (select jsonb_build_object('id', p.id, 'username', p.username, 'display_name', p.display_name,
+                                         'avatar_url', p.avatar_url) from profiles p where p.id = x.other),
+      'role', x.role,
+      'last', (select left(m.body, 120) from lesson_messages m
+                where m.coach_id = x.coach_id and m.student_id = x.student_id order by m.id desc limit 1),
+      'last_at', (select max(m.created_at) from lesson_messages m
+                   where m.coach_id = x.coach_id and m.student_id = x.student_id)) as t
+      from (select distinct l.coach_id, l.student_id,
+                   case when l.coach_id = auth.uid() then l.student_id else l.coach_id end as other,
+                   case when l.coach_id = auth.uid() then 'coach' else 'student' end as role
+              from lessons l
+             where l.status <> 'held' and (l.coach_id = auth.uid() or l.student_id = auth.uid())) x
+  ) s
+$$;
+
+-- -----------------------------------------------------------------------------
+-- Reviews: the student, in the 14 days after the lesson
+-- -----------------------------------------------------------------------------
+create table if not exists public.lesson_reviews (
+  lesson_id     uuid primary key references public.lessons(id) on delete cascade,
+  coach_id      uuid not null references public.profiles(id) on delete cascade,
+  rating        smallint not null check (rating between 1 and 5),
+  text          text check (char_length(text) <= 500),
+  created_at    timestamptz not null default now(),
+  hidden_by     uuid,
+  hidden_reason text
+);
+create index if not exists lesson_reviews_coach on public.lesson_reviews (coach_id, created_at desc);
+alter table public.lesson_reviews enable row level security;
+revoke all on public.lesson_reviews from public, anon, authenticated;
+
+create or replace function public.academy_review(p_lesson uuid, p_rating int, p_text text default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  l public.lessons;
+begin
+  select * into l from lessons where id = p_lesson;
+  if l.id is null or l.student_id is distinct from auth.uid() then
+    perform private.ac_fail(404, 'not_found', 'No such lesson of yours.');
+  end if;
+  if l.status not in ('completed', 'released') or now() > upper(l.during) + interval '14 days' then
+    perform private.ac_fail(409, 'review_closed', 'You can review a lesson you took, for 14 days after it.');
+  end if;
+  if p_rating is null or p_rating not between 1 and 5 or char_length(coalesce(p_text, '')) > 500 then
+    perform private.ac_fail(400, 'invalid_review', 'One to five stars, and up to 500 characters.');
+  end if;
+  insert into lesson_reviews (lesson_id, coach_id, rating, text)
+  values (l.id, l.coach_id, p_rating, nullif(btrim(p_text), ''))
+  on conflict (lesson_id) do update set rating = excluded.rating, text = excluded.text, created_at = now()
+   where lesson_reviews.hidden_by is null;
+  return jsonb_build_object('lesson_id', l.id, 'rating', p_rating);
+end $$;
+
+-- Support hides a review that breaks the rules (abuse, contact details); it
+-- stops counting towards the coach's score.
+create or replace function public.academy_review_hide(p_lesson uuid, p_reason text)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  cty text;
+begin
+  select l.country into cty from lessons l where l.id = p_lesson;
+  if not private.academy_is('support', cty) then
+    perform private.ac_fail(403, 'staff_only', 'Only academy support can hide a review.');
+  end if;
+  if char_length(btrim(coalesce(p_reason, ''))) < 3 then
+    perform private.ac_fail(400, 'reason_needed', 'Say why.');
+  end if;
+  update lesson_reviews set hidden_by = auth.uid(), hidden_reason = left(p_reason, 300) where lesson_id = p_lesson;
+  if not found then
+    perform private.ac_fail(404, 'not_found', 'No review on that lesson.');
+  end if;
+  perform private.ac_audit('review.hide', 'lesson', p_lesson::text, null, jsonb_build_object('reason', p_reason));
+  return jsonb_build_object('hidden', true);
+end $$;
+
+-- The coach's figures with real reviews (replaces week 4's): reliability as
+-- before, a Bayesian review average over visible reviews.
+create or replace function private.ac_coach_stats(p_coach uuid)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  with recent as (
+    select status from lessons
+     where coach_id = p_coach and lower(during) > now() - interval '60 days' and lower(during) < now()
+       and status not in ('held', 'cancelled_student')
+  ), rv as (
+    select avg(rating)::numeric as avg, count(*) as n from lesson_reviews where coach_id = p_coach and hidden_by is null
+  )
+  select jsonb_build_object(
+    'median_gain', null, 'gain_students', 0,
+    'reviews_avg', (select round(avg, 2) from rv), 'reviews_n', (select n from rv),
+    'reliability', case when (select count(*) from recent) = 0 then 1.0
+                        else round(1 - (select count(*) from recent where status in ('cancelled_coach', 'no_show_coach'))::numeric
+                                       / (select count(*) from recent), 3) end,
+    'lessons', (select count(*) from lessons where coach_id = p_coach and status = 'released'))
+$$;
+
+create or replace function public.academy_coach_reviews(p_username text)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(jsonb_agg(jsonb_build_object('rating', r.rating, 'text', r.text, 'at', r.created_at,
+                                               'kind', l.kind,
+                                               'by', (select coalesce(nullif(split_part(p.display_name, ' ', 1), ''), p.username)
+                                                        from profiles p where p.id = l.student_id))
+                            order by r.created_at desc), '[]'::jsonb)
+    from (select r.* from lesson_reviews r join profiles c on c.id = r.coach_id
+           where c.username = lower(p_username) and r.hidden_by is null
+           order by r.created_at desc limit 30) r
+    join lessons l on l.id = r.lesson_id
+$$;
+
+-- -----------------------------------------------------------------------------
+-- My lessons (replaces week 4's): one lesson as the room needs it
+-- -----------------------------------------------------------------------------
+create or replace function private.ac_lesson_json(l public.lessons)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select jsonb_build_object(
+    'id', l.id, 'role', case when l.coach_id = auth.uid() then 'coach' else 'student' end,
+    'with', (select jsonb_build_object('id', p.id, 'username', p.username, 'display_name', p.display_name,
+                                       'avatar_url', p.avatar_url)
+               from profiles p where p.id = case when l.coach_id = auth.uid() then l.student_id else l.coach_id end),
+    'kind', l.kind, 'starts_at', lower(l.during), 'ends_at', upper(l.during), 'minutes', l.minutes,
+    'price_minor', l.price_minor, 'currency', l.currency, 'status', l.status, 'hold_until', l.hold_until,
+    -- The link shows from 15 minutes before the lesson (spec §3.6).
+    'video_link', case when (now() >= lower(l.during) - interval '15 minutes' and l.status = 'booked')
+                            or l.coach_id = auth.uid() then l.video_link end,
+    'has_video_link', l.video_link is not null,
+    'coach_notes', case when l.coach_id = auth.uid() then l.coach_notes end,
+    'dispute_reason', l.dispute_reason, 'dispute_outcome', l.dispute_outcome,
+    'can_cancel', l.status = 'booked' and lower(l.during) > now(),
+    'cancel_refunds', l.coach_id = auth.uid() or lower(l.during) >= now() + interval '24 hours',
+    'can_report', l.status in ('booked', 'completed') and now() between upper(l.during)
+                  and upper(l.during) + interval '2 hours',
+    'can_dispute', l.settled_at is null and now() <= upper(l.during) + interval '24 hours'
+                   and ((l.student_id = auth.uid() and l.status in ('completed', 'no_show_student'))
+                        or (l.coach_id = auth.uid() and l.status = 'no_show_coach')),
+    'review', (select jsonb_build_object('rating', r.rating, 'text', r.text) from lesson_reviews r
+                where r.lesson_id = l.id and (l.student_id = auth.uid() or r.hidden_by is null)),
+    'can_review', l.student_id = auth.uid() and l.status in ('completed', 'released')
+                  and now() <= upper(l.during) + interval '14 days',
+    'homework_open', (select count(*) from homework h where h.lesson_id = l.id and h.done_at is null))
+$$;
+
+create or replace function public.academy_lessons()
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(jsonb_agg(private.ac_lesson_json(l) order by lower(l.during) desc), '[]'::jsonb)
+    from lessons l
+   where (l.student_id = auth.uid() or l.coach_id = auth.uid())
+     and not (l.status = 'held' and l.hold_until < now())
+$$;
+
+-- The room: the lesson, its board, its homework, and where to listen.
+create or replace function public.academy_lesson_room(p_lesson uuid)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  l public.lessons;
+begin
+  select * into l from lessons where id = p_lesson;
+  if l.id is null or auth.uid() is null or auth.uid() not in (l.coach_id, l.student_id)
+     or (l.status = 'held' and l.hold_until < now()) then
+    perform private.ac_fail(404, 'not_found', 'No such lesson.');
+  end if;
+  return jsonb_build_object(
+    'lesson', private.ac_lesson_json(l),
+    'board', (select jsonb_build_object('fen', b.fen, 'start_fen', b.start_fen, 'pgn', b.pgn,
+                                        'orientation', b.orientation, 'rev', b.rev, 'updated_at', b.updated_at)
+                from lesson_boards b where b.lesson_id = l.id),
+    'topic', case when l.status = 'booked' then private.ac_lesson_topic(l.id) end,
+    'homework', public.academy_homework(l.id),
+    'server_now', now());
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- Goals (spec §3.5)
+-- -----------------------------------------------------------------------------
+create table if not exists public.goals (
+  id          uuid primary key default gen_random_uuid(),
+  profile_id  uuid not null references public.profiles(id) on delete cascade,
+  metric      text not null check (metric in ('index', 'ocheso_rating', 'fide_rating', 'level', 'first_fide_rating')),
+  pool        text check (pool in ('blitz', 'rapid', 'classical')),
+  target      int not null,
+  deadline    date not null,
+  baseline    int not null,
+  baseline_at timestamptz not null default now(),
+  status      text not null default 'active' check (status in ('active', 'achieved', 'expired', 'dropped')),
+  achieved_at timestamptz,
+  created_at  timestamptz not null default now()
+);
+create index if not exists goals_active on public.goals (profile_id) where status = 'active';
+alter table public.goals enable row level security;
+drop policy if exists goals_own on public.goals;
+create policy goals_own on public.goals for select to authenticated using (profile_id = auth.uid());
+revoke all on public.goals from public, anon, authenticated;
+grant select on public.goals to authenticated;
+
+-- Where someone stands on a metric now; null when they have no figure yet.
+create or replace function private.ac_goal_value(p_profile uuid, p_metric text, p_pool text)
+returns int language sql stable security definer set search_path = public, extensions as $$
+  select case p_metric
+    when 'index' then (select value from ocheso_index where profile_id = p_profile)
+    when 'level' then (select level::int from ocheso_index where profile_id = p_profile)
+    when 'ocheso_rating' then (select round(rating)::int from ocheso_ratings
+                                where profile_id = p_profile and pool = p_pool and games > 0)
+    when 'fide_rating' then (select (ratings -> p_pool ->> 'r')::int from linked_ratings
+                              where profile_id = p_profile and system = 'fide' and status = 'verified')
+    when 'first_fide_rating' then (select case when exists (
+                                      select 1 from linked_ratings, jsonb_each(ratings) r
+                                       where profile_id = p_profile and system = 'fide' and status = 'verified'
+                                         and (r.value ->> 'r') ~ '^[0-9]+$') then 1 else 0 end)
+  end
+$$;
+
+create or replace function public.goal_progress(p_goal uuid)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select jsonb_build_object(
+    'value', v.value,
+    'percent', case when g.status = 'achieved' then 100
+                    when v.value is null then 0
+                    when g.target = g.baseline then 100
+                    else greatest(0, least(100, round(100.0 * (v.value - g.baseline) / (g.target - g.baseline)))) end,
+    'per_week', case when g.status <> 'active' or v.value is null or v.value >= g.target then 0
+                     else ceil((g.target - v.value)::numeric
+                               / greatest(1, (g.deadline - current_date)::numeric / 7)) end,
+    'weeks_left', greatest(0, round((g.deadline - current_date)::numeric / 7, 1)))
+    from goals g, lateral (select private.ac_goal_value(g.profile_id, g.metric, g.pool) as value) v
+   where g.id = p_goal and (g.profile_id = auth.uid() or auth.uid() is null)
+$$;
+
+create or replace function private.ac_goal_json(g public.goals)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select to_jsonb(g) - 'profile_id' || jsonb_build_object('progress', public.goal_progress(g.id))
+$$;
+
+create or replace function public.academy_goals()
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(jsonb_agg(private.ac_goal_json(g)
+                            order by (g.status = 'active') desc, g.deadline, g.created_at desc), '[]'::jsonb)
+    from (select * from goals where profile_id = auth.uid() and status <> 'dropped'
+           order by created_at desc limit 30) g
+$$;
+
+create or replace function public.academy_goal_set(p_metric text, p_target int, p_deadline date, p_pool text default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me  uuid := auth.uid();
+  now_v int;
+  g   public.goals;
+begin
+  if not exists (select 1 from academy_members where profile_id = me) then
+    perform private.ac_fail(403, 'not_member', 'Join the academy first.');
+  end if;
+  if (select count(*) from goals where profile_id = me and status = 'active') >= 3 then
+    perform private.ac_fail(409, 'too_many_goals', 'Three goals at a time. Drop one to add another.');
+  end if;
+  if p_metric not in ('index', 'ocheso_rating', 'fide_rating', 'level', 'first_fide_rating') then
+    perform private.ac_fail(400, 'invalid_goal', 'Choose what to aim for.');
+  end if;
+  if p_metric in ('ocheso_rating', 'fide_rating') and coalesce(p_pool, '') not in ('blitz', 'rapid', 'classical') then
+    perform private.ac_fail(400, 'invalid_goal', 'Choose blitz, rapid or classical.');
+  end if;
+  if p_metric not in ('ocheso_rating', 'fide_rating') then
+    p_pool := null;
+  end if;
+  if p_metric = 'first_fide_rating' then
+    p_target := 1;
+  end if;
+  if p_deadline is null or p_deadline < current_date + 7 or p_deadline > current_date + 730 then
+    perform private.ac_fail(400, 'invalid_deadline', 'Set a date between a week and two years from now.');
+  end if;
+  now_v := private.ac_goal_value(me, p_metric, p_pool);
+  if p_metric = 'level' and (p_target is null or p_target not between 1 and 20) then
+    perform private.ac_fail(400, 'invalid_goal', 'Levels run from 1 to 20.');
+  end if;
+  if p_metric in ('index', 'ocheso_rating', 'fide_rating') and (p_target is null or p_target not between 400 and 3000) then
+    perform private.ac_fail(400, 'invalid_goal', 'Aim for a rating between 400 and 3000.');
+  end if;
+  if now_v is not null and now_v >= p_target then
+    perform private.ac_fail(409, 'already_there', 'You''re already there. Aim higher.');
+  end if;
+  if p_metric = 'fide_rating' and now_v is null then
+    perform private.ac_fail(409, 'no_fide_rating', 'Link a FIDE ID with a rating first, or aim for your first FIDE rating.');
+  end if;
+  insert into goals (profile_id, metric, pool, target, deadline, baseline)
+  values (me, p_metric, p_pool, p_target, p_deadline, coalesce(now_v, case when p_metric = 'level' then 1 else 0 end))
+  returning * into g;
+  return private.ac_goal_json(g);
+end $$;
+
+create or replace function public.academy_goal_drop(p_goal uuid)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+begin
+  update goals set status = 'dropped' where id = p_goal and profile_id = auth.uid() and status = 'active';
+  if not found then
+    perform private.ac_fail(404, 'not_found', 'No such active goal.');
+  end if;
+  return public.academy_goals();
+end $$;
+
+-- Tick off whatever a person has reached, now. Called as ratings change and
+-- hourly from the tick; queues the "goal reached" email.
+create or replace function private.ac_goals_check(p_profile uuid)
+returns int language plpgsql security definer set search_path = public, extensions as $$
+declare
+  g public.goals;
+  v int;
+  n int := 0;
+begin
+  for g in select * from goals where profile_id = p_profile and status = 'active' for update skip locked loop
+    v := private.ac_goal_value(g.profile_id, g.metric, g.pool);
+    if v is not null and v >= g.target then
+      update goals set status = 'achieved', achieved_at = now() where id = g.id;
+      insert into private.mail_outbox (kind, to_user, data)
+      values ('academy-goal', g.profile_id, jsonb_build_object('metric', g.metric, 'pool', g.pool, 'target', g.target,
+                                                               'value', v, 'baseline', g.baseline,
+                                                               'days', (current_date - g.created_at::date)));
+      n := n + 1;
+    end if;
+  end loop;
+  return n;
+end $$;
+
+create or replace function private.ac_goals_on_rating()
+returns trigger language plpgsql security definer set search_path = public, extensions as $$
+begin
+  perform private.ac_goals_check(new.profile_id);
+  return null;
+end $$;
+drop trigger if exists rating_history_goals on public.rating_history;
+create trigger rating_history_goals after insert on public.rating_history
+  for each row execute function private.ac_goals_on_rating();
+drop trigger if exists ocheso_index_goals on public.ocheso_index;
+create trigger ocheso_index_goals after insert or update on public.ocheso_index
+  for each row execute function private.ac_goals_on_rating();
+drop trigger if exists linked_ratings_goals on public.linked_ratings;
+create trigger linked_ratings_goals after update of ratings, status on public.linked_ratings
+  for each row execute function private.ac_goals_on_rating();
+
+-- Hourly: anything reached that no trigger saw, and goals past their date.
+create or replace function private.ac_tick_goals(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  achieved int := 0;
+  expired int;
+  p uuid;
+begin
+  for p in select distinct profile_id from goals where status = 'active' loop
+    achieved := achieved + private.ac_goals_check(p);
+  end loop;
+  update goals set status = 'expired' where status = 'active' and deadline < current_date;
+  get diagnostics expired = row_count;
+  return jsonb_build_object('achieved', achieved, 'expired', expired);
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- Content: news, guides, Go Pro, pages; external events (spec §3.9)
+-- -----------------------------------------------------------------------------
+create table if not exists public.articles (
+  id           uuid primary key default gen_random_uuid(),
+  country      text check (country ~ '^[A-Z]{2}$'),
+  kind         text not null check (kind in ('news', 'guide', 'gopro', 'page')),
+  slug         text not null unique check (slug ~ '^[a-z0-9]+(-[a-z0-9]+)*$' and char_length(slug) <= 80),
+  title        text not null check (char_length(title) between 3 and 120),
+  summary      text not null check (char_length(summary) between 1 and 160),
+  body_md      text not null default '' check (char_length(body_md) <= 20000),
+  -- [{id, text, action?: {label, href}}]
+  steps        jsonb not null default '[]',
+  action       jsonb,
+  cover_path   text,
+  status       text not null default 'draft' check (status in ('draft', 'review', 'published', 'archived')),
+  author_id    uuid references public.profiles(id) on delete set null,
+  reviewer_id  uuid references public.profiles(id) on delete set null,
+  published_at timestamptz,
+  created_at   timestamptz not null default now(),
+  updated_at   timestamptz not null default now()
+);
+create index if not exists articles_list on public.articles (kind, status, published_at desc);
+drop trigger if exists articles_touch on public.articles;
+create trigger articles_touch before update on public.articles
+  for each row execute function public.touch_updated_at();
+alter table public.articles enable row level security;
+revoke all on public.articles from public, anon, authenticated;
+
+create table if not exists public.guide_progress (
+  profile_id uuid not null references public.profiles(id) on delete cascade,
+  article_id uuid not null references public.articles(id) on delete cascade,
+  steps_done text[] not null default '{}',
+  updated_at timestamptz not null default now(),
+  primary key (profile_id, article_id)
+);
+alter table public.guide_progress enable row level security;
+revoke all on public.guide_progress from public, anon, authenticated;
+
+create table if not exists public.external_events (
+  id               uuid primary key default gen_random_uuid(),
+  country          text not null check (country ~ '^[A-Z]{2}$'),
+  name             text not null check (char_length(name) between 3 and 140),
+  city             text check (char_length(city) <= 80),
+  starts_on        date not null,
+  ends_on          date not null,
+  fide_rated       boolean not null default false,
+  pool             text check (pool in ('blitz', 'rapid', 'classical')),
+  organiser        text check (char_length(organiser) <= 120),
+  url              text check (url ~ '^https://\S{4,}$' and char_length(url) <= 500),
+  registration_url text check (registration_url ~ '^https://\S{4,}$' and char_length(url) <= 500),
+  tournament_id    uuid references public.tournaments(id) on delete set null,
+  source           text check (char_length(source) <= 200),
+  status           text not null default 'draft' check (status in ('draft', 'published', 'cancelled')),
+  created_by       uuid,
+  created_at       timestamptz not null default now(),
+  updated_at       timestamptz not null default now(),
+  check (ends_on >= starts_on)
+);
+create index if not exists external_events_list on public.external_events (country, status, starts_on);
+drop trigger if exists external_events_touch on public.external_events;
+create trigger external_events_touch before update on public.external_events
+  for each row execute function public.touch_updated_at();
+alter table public.external_events enable row level security;
+revoke all on public.external_events from public, anon, authenticated;
+
+create or replace function private.ac_article_card(a public.articles)
+returns jsonb language sql stable as $$
+  select jsonb_build_object('id', a.id, 'kind', a.kind, 'slug', a.slug, 'title', a.title, 'summary', a.summary,
+                            'country', a.country, 'cover_path', a.cover_path, 'published_at', a.published_at,
+                            'steps_n', jsonb_array_length(a.steps))
+$$;
+
+-- Published articles of a kind, for a country (and those for everyone).
+create or replace function public.academy_content(p_kind text default null, p_country text default null)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(jsonb_agg(private.ac_article_card(a) order by a.published_at desc), '[]'::jsonb)
+    from (select * from articles
+           where status = 'published' and (p_kind is null or kind = p_kind)
+             and (country is null or p_country is null or country = p_country)
+           order by published_at desc limit 100) a
+$$;
+
+create or replace function public.academy_article(p_slug text)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select private.ac_article_card(a) || jsonb_build_object(
+           'body_md', a.body_md, 'steps', a.steps, 'action', a.action, 'status', a.status,
+           'steps_done', (select to_jsonb(g.steps_done) from guide_progress g
+                           where g.profile_id = auth.uid() and g.article_id = a.id))
+    from articles a
+   where a.slug = lower(p_slug)
+     and (a.status = 'published'
+          or (a.status <> 'archived' and private.academy_is('editor', coalesce(a.country, 'NG'))))
+$$;
+
+create or replace function public.academy_guide_step(p_article uuid, p_step text, p_done boolean)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  a public.articles;
+  done text[];
+begin
+  select * into a from articles where id = p_article and status = 'published';
+  if a.id is null or auth.uid() is null then
+    perform private.ac_fail(404, 'not_found', 'No such guide.');
+  end if;
+  if not exists (select 1 from jsonb_array_elements(a.steps) s where s ->> 'id' = p_step) then
+    perform private.ac_fail(400, 'invalid_step', 'No such step.');
+  end if;
+  insert into guide_progress (profile_id, article_id, steps_done)
+  values (auth.uid(), a.id, case when p_done then array[p_step] else '{}' end)
+  on conflict (profile_id, article_id) do update
+     set steps_done = case when p_done
+                           then (select array_agg(distinct x) from unnest(guide_progress.steps_done || p_step) x)
+                           else array_remove(guide_progress.steps_done, p_step) end,
+         updated_at = now()
+  returning steps_done into done;
+  return jsonb_build_object('steps_done', to_jsonb(done));
+end $$;
+
+-- Editors: every article they may work on.
+create or replace function public.academy_articles_admin(p_status text default null)
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not exists (select 1 from academy_staff where user_id = auth.uid() and role in ('editor', 'admin')) then
+    perform private.ac_fail(403, 'staff_only', 'Only academy editors can see this.');
+  end if;
+  return coalesce((select jsonb_agg(private.ac_article_card(a) || jsonb_build_object(
+                     'status', a.status, 'updated_at', a.updated_at,
+                     'author', (select username from profiles where id = a.author_id),
+                     'reviewer', (select username from profiles where id = a.reviewer_id),
+                     'mine', a.author_id = auth.uid())
+                   order by a.updated_at desc)
+                     from articles a
+                    where (p_status is null or a.status = p_status)
+                      and private.academy_is('editor', coalesce(a.country, 'NG'))), '[]'::jsonb);
+end $$;
+
+create or replace function private.ac_steps_ok(s jsonb)
+returns boolean language sql immutable as $$
+  select jsonb_typeof(s) = 'array' and jsonb_array_length(s) <= 12
+     and not exists (select 1 from jsonb_array_elements(s) e
+                      where coalesce(e ->> 'id', '') !~ '^[a-z0-9-]{1,30}$'
+                         or char_length(coalesce(e ->> 'text', '')) not between 1 and 300
+                         or (e ? 'action' and (char_length(coalesce(e -> 'action' ->> 'label', '')) not between 1 and 40
+                                               or coalesce(e -> 'action' ->> 'href', '') !~ '^(/[^\s]*|https://\S+)$')))
+     and (select count(distinct e ->> 'id') from jsonb_array_elements(s) e) = jsonb_array_length(s)
+$$;
+
+-- Create (no id) or change a draft. A published article goes back to draft
+-- when it is changed, and needs a second look again.
+create or replace function public.academy_article_save(p jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  a public.articles;
+  cty text := nullif(p ->> 'country', '');
+begin
+  if not private.academy_is('editor', coalesce(cty, 'NG')) then
+    perform private.ac_fail(403, 'staff_only', 'Only academy editors can write content.');
+  end if;
+  if coalesce(p ->> 'kind', '') not in ('news', 'guide', 'gopro', 'page')
+     or coalesce(p ->> 'slug', '') !~ '^[a-z0-9]+(-[a-z0-9]+)*$' or char_length(p ->> 'slug') > 80
+     or char_length(coalesce(p ->> 'title', '')) not between 3 and 120
+     or char_length(coalesce(p ->> 'summary', '')) not between 1 and 160
+     or char_length(coalesce(p ->> 'body_md', '')) > 20000
+     or not private.ac_steps_ok(coalesce(p -> 'steps', '[]'::jsonb)) then
+    perform private.ac_fail(400, 'invalid_article', 'Check the kind, slug, title (3–120), summary (up to 160) and steps.');
+  end if;
+  if p ? 'id' and p ->> 'id' is not null then
+    select * into a from articles where id = (p ->> 'id')::uuid for update;
+    if a.id is null or a.status = 'archived' then
+      perform private.ac_fail(404, 'not_found', 'No such article.');
+    end if;
+    update articles set country = cty, kind = p ->> 'kind', slug = p ->> 'slug', title = p ->> 'title',
+                        summary = p ->> 'summary', body_md = coalesce(p ->> 'body_md', ''),
+                        steps = coalesce(p -> 'steps', '[]'::jsonb), action = p -> 'action',
+                        status = case when status = 'published' then 'draft' else status end,
+                        reviewer_id = null
+     where id = a.id returning * into a;
+  else
+    insert into articles (country, kind, slug, title, summary, body_md, steps, action, author_id)
+    values (cty, p ->> 'kind', p ->> 'slug', p ->> 'title', p ->> 'summary', coalesce(p ->> 'body_md', ''),
+            coalesce(p -> 'steps', '[]'::jsonb), p -> 'action', auth.uid())
+    returning * into a;
+  end if;
+  return public.academy_article(a.slug);
+exception when unique_violation then
+  perform private.ac_fail(409, 'slug_taken', 'Another article has that slug.');
+end $$;
+
+-- draft -> review (send for a second look); review -> published (someone
+-- else, or an admin on their own, logged); review -> draft (send back);
+-- published -> archived.
+create or replace function public.academy_article_status(p_id uuid, p_to text, p_note text default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  a public.articles;
+  self boolean;
+begin
+  select * into a from articles where id = p_id for update;
+  if a.id is null or not private.academy_is('editor', coalesce(a.country, 'NG')) then
+    perform private.ac_fail(404, 'not_found', 'No such article.');
+  end if;
+  self := coalesce(a.author_id = auth.uid(), false);
+  if not ((a.status = 'draft' and p_to = 'review') or (a.status = 'review' and p_to in ('published', 'draft'))
+          or (a.status = 'published' and p_to = 'archived') or (a.status = 'archived' and p_to = 'draft')) then
+    perform private.ac_fail(409, 'bad_transition', 'An article can''t go from ' || a.status || ' to ' || p_to || '.');
+  end if;
+  if p_to = 'published' and self and not private.academy_is('admin', coalesce(a.country, 'NG')) then
+    perform private.ac_fail(403, 'second_reviewer', 'Someone else has to publish what you wrote.');
+  end if;
+  update articles set status = p_to,
+                      reviewer_id = case when p_to = 'published' then auth.uid() else reviewer_id end,
+                      published_at = case when p_to = 'published' then coalesce(published_at, now()) else published_at end
+   where id = a.id returning * into a;
+  perform private.ac_audit('article.' || p_to, 'article', a.id::text, null,
+                           jsonb_build_object('slug', a.slug, 'note', p_note, 'self_approved', p_to = 'published' and self));
+  return public.academy_article(a.slug);
+end $$;
+
+create or replace function public.academy_events(p_country text default 'NG', p_past boolean default false)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(jsonb_agg(to_jsonb(e) - 'created_by' - 'source'
+                            || jsonb_build_object('tournament_slug', (select t.slug from tournaments t where t.id = e.tournament_id))
+                            order by case when p_past then -extract(epoch from e.starts_on) else extract(epoch from e.starts_on) end),
+                  '[]'::jsonb)
+    from external_events e
+   where e.country = p_country and e.status <> 'draft'
+     and (case when p_past then e.ends_on < current_date else e.ends_on >= current_date end)
+$$;
+
+create or replace function public.academy_events_admin(p_country text default 'NG')
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not private.academy_is('editor', p_country) then
+    perform private.ac_fail(403, 'staff_only', 'Only academy editors can see this.');
+  end if;
+  return coalesce((select jsonb_agg(to_jsonb(e) order by e.starts_on desc)
+                     from external_events e where e.country = p_country), '[]'::jsonb);
+end $$;
+
+create or replace function public.academy_event_save(p jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  e public.external_events;
+  cty text := coalesce(p ->> 'country', 'NG');
+begin
+  if not private.academy_is('editor', cty) then
+    perform private.ac_fail(403, 'staff_only', 'Only academy editors can list events.');
+  end if;
+  if coalesce(p ->> 'status', 'draft') not in ('draft', 'published', 'cancelled') then
+    perform private.ac_fail(400, 'invalid_event', 'Draft, published or cancelled.');
+  end if;
+  begin
+    if p ? 'id' and p ->> 'id' is not null then
+      update external_events set country = cty, name = p ->> 'name', city = nullif(p ->> 'city', ''),
+             starts_on = (p ->> 'starts_on')::date, ends_on = coalesce((p ->> 'ends_on')::date, (p ->> 'starts_on')::date),
+             fide_rated = coalesce((p ->> 'fide_rated')::boolean, false), pool = nullif(p ->> 'pool', ''),
+             organiser = nullif(p ->> 'organiser', ''), url = nullif(p ->> 'url', ''),
+             registration_url = nullif(p ->> 'registration_url', ''), source = nullif(p ->> 'source', ''),
+             status = coalesce(p ->> 'status', status)
+       where id = (p ->> 'id')::uuid returning * into e;
+      if e.id is null then
+        perform private.ac_fail(404, 'not_found', 'No such event.');
+      end if;
+    else
+      insert into external_events (country, name, city, starts_on, ends_on, fide_rated, pool, organiser, url,
+                                   registration_url, source, status, created_by)
+      values (cty, p ->> 'name', nullif(p ->> 'city', ''), (p ->> 'starts_on')::date,
+              coalesce((p ->> 'ends_on')::date, (p ->> 'starts_on')::date), coalesce((p ->> 'fide_rated')::boolean, false),
+              nullif(p ->> 'pool', ''), nullif(p ->> 'organiser', ''), nullif(p ->> 'url', ''),
+              nullif(p ->> 'registration_url', ''), nullif(p ->> 'source', ''), coalesce(p ->> 'status', 'draft'), auth.uid())
+      returning * into e;
+    end if;
+  exception when check_violation or not_null_violation or invalid_datetime_format or datetime_field_overflow
+                 or invalid_text_representation then
+    perform private.ac_fail(400, 'invalid_event', 'Check the name, the dates, and that links start with https://.');
+  end;
+  perform private.ac_audit('event.save', 'event', e.id::text, null, jsonb_build_object('name', e.name, 'status', e.status));
+  return to_jsonb(e);
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- The Today bundle (spec §4.1 GET /me): next lesson, homework due, goals
+-- -----------------------------------------------------------------------------
+create or replace function public.academy_today()
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select jsonb_build_object(
+    'next_lesson', (select private.ac_lesson_json(l) from lessons l
+                     where (l.student_id = auth.uid() or l.coach_id = auth.uid()) and l.status = 'booked'
+                       and upper(l.during) > now()
+                     order by lower(l.during) limit 1),
+    'homework_due', (select coalesce(jsonb_agg(private.ac_homework_json(h) order by h.due_at nulls last), '[]'::jsonb)
+                       from (select * from homework where student_id = auth.uid() and done_at is null
+                              order by due_at nulls last, created_at limit 3) h),
+    'homework_open', (select count(*) from homework where student_id = auth.uid() and done_at is null),
+    'to_check', (select count(*) from homework where coach_id = auth.uid() and done_at is not null and coach_check is null
+                   and kind = 'position'),
+    'goals', (select coalesce(jsonb_agg(private.ac_goal_json(g) order by g.deadline), '[]'::jsonb)
+                from goals g where g.profile_id = auth.uid() and g.status = 'active'),
+    'goal_reached', (select private.ac_goal_json(g) from goals g
+                      where g.profile_id = auth.uid() and g.status = 'achieved' and g.achieved_at > now() - interval '7 days'
+                      order by g.achieved_at desc limit 1),
+    'to_review', (select coalesce(jsonb_agg(jsonb_build_object('id', l.id, 'with',
+                                                               (select coalesce(display_name, username) from profiles
+                                                                 where id = l.coach_id), 'starts_at', lower(l.during))), '[]'::jsonb)
+                    from (select * from lessons l
+                           where l.student_id = auth.uid() and l.status in ('completed', 'released')
+                             and now() <= upper(l.during) + interval '14 days'
+                             and not exists (select 1 from lesson_reviews r where r.lesson_id = l.id)
+                           order by lower(l.during) desc limit 2) l))
+  where auth.uid() is not null
+$$;
+
+-- -----------------------------------------------------------------------------
+-- Who may call what (week 6)
+-- -----------------------------------------------------------------------------
+revoke all on function private.ac_fen_ok(text) from public, anon, authenticated;
+revoke all on function private.ac_lesson_topic(uuid) from public, anon, authenticated;
+revoke all on function private.ac_homework_json(public.homework) from public, anon, authenticated;
+revoke all on function private.ac_homework_from_games() from public, anon, authenticated;
+revoke all on function private.mask_contacts_text(text) from public, anon, authenticated;
+revoke all on function private.ac_pair_unmasked(uuid, uuid) from public, anon, authenticated;
+revoke all on function private.mask_contacts() from public, anon, authenticated;
+revoke all on function private.ac_pair(uuid) from public, anon, authenticated;
+revoke all on function private.ac_lesson_json(public.lessons) from public, anon, authenticated;
+revoke all on function private.ac_goal_value(uuid, text, text) from public, anon, authenticated;
+revoke all on function private.ac_goal_json(public.goals) from public, anon, authenticated;
+revoke all on function private.ac_goals_check(uuid) from public, anon, authenticated;
+revoke all on function private.ac_goals_on_rating() from public, anon, authenticated;
+revoke all on function private.ac_tick_goals(jsonb) from public, anon, authenticated;
+revoke all on function private.ac_article_card(public.articles) from public, anon, authenticated;
+revoke all on function private.ac_steps_ok(jsonb) from public, anon, authenticated;
+
+revoke all on function public.academy_board_set(uuid, text, text, text, text) from public, anon;
+revoke all on function public.academy_homework_set(uuid, text, jsonb, timestamptz) from public, anon;
+revoke all on function public.academy_homework(uuid) from public, anon;
+revoke all on function public.academy_homework_submit(uuid, jsonb) from public, anon;
+revoke all on function public.academy_homework_check(uuid, boolean, text) from public, anon;
+revoke all on function public.academy_messages(uuid, bigint) from public, anon;
+revoke all on function public.academy_message_send(uuid, text) from public, anon;
+revoke all on function public.academy_threads() from public, anon;
+revoke all on function public.academy_review(uuid, int, text) from public, anon;
+revoke all on function public.academy_review_hide(uuid, text) from public, anon;
+revoke all on function public.academy_lessons() from public, anon;
+revoke all on function public.academy_lesson_room(uuid) from public, anon;
+revoke all on function public.goal_progress(uuid) from public, anon;
+revoke all on function public.academy_goals() from public, anon;
+revoke all on function public.academy_goal_set(text, int, date, text) from public, anon;
+revoke all on function public.academy_goal_drop(uuid) from public, anon;
+revoke all on function public.academy_guide_step(uuid, text, boolean) from public, anon;
+revoke all on function public.academy_articles_admin(text) from public, anon;
+revoke all on function public.academy_article_save(jsonb) from public, anon;
+revoke all on function public.academy_article_status(uuid, text, text) from public, anon;
+revoke all on function public.academy_events_admin(text) from public, anon;
+revoke all on function public.academy_event_save(jsonb) from public, anon;
+revoke all on function public.academy_today() from public, anon;
+grant execute on function public.academy_board_set(uuid, text, text, text, text) to authenticated;
+grant execute on function public.academy_homework_set(uuid, text, jsonb, timestamptz) to authenticated;
+grant execute on function public.academy_homework(uuid) to authenticated;
+grant execute on function public.academy_homework_submit(uuid, jsonb) to authenticated;
+grant execute on function public.academy_homework_check(uuid, boolean, text) to authenticated;
+grant execute on function public.academy_messages(uuid, bigint) to authenticated;
+grant execute on function public.academy_message_send(uuid, text) to authenticated;
+grant execute on function public.academy_threads() to authenticated;
+grant execute on function public.academy_review(uuid, int, text) to authenticated;
+grant execute on function public.academy_review_hide(uuid, text) to authenticated;
+grant execute on function public.academy_lessons() to authenticated;
+grant execute on function public.academy_lesson_room(uuid) to authenticated;
+grant execute on function public.goal_progress(uuid) to authenticated;
+grant execute on function public.academy_goals() to authenticated;
+grant execute on function public.academy_goal_set(text, int, date, text) to authenticated;
+grant execute on function public.academy_goal_drop(uuid) to authenticated;
+grant execute on function public.academy_guide_step(uuid, text, boolean) to authenticated;
+grant execute on function public.academy_articles_admin(text) to authenticated;
+grant execute on function public.academy_article_save(jsonb) to authenticated;
+grant execute on function public.academy_article_status(uuid, text, text) to authenticated;
+grant execute on function public.academy_events_admin(text) to authenticated;
+grant execute on function public.academy_event_save(jsonb) to authenticated;
+grant execute on function public.academy_today() to authenticated;
+-- Content, events and reviews are public.
+revoke all on function public.academy_content(text, text) from public;
+revoke all on function public.academy_article(text) from public;
+revoke all on function public.academy_events(text, boolean) from public;
+revoke all on function public.academy_coach_reviews(text) from public;
+grant execute on function public.academy_content(text, text) to anon, authenticated;
+grant execute on function public.academy_article(text) to anon, authenticated;
+grant execute on function public.academy_events(text, boolean) to anon, authenticated;
+grant execute on function public.academy_coach_reviews(text) to anon, authenticated;
+
+-- -----------------------------------------------------------------------------
+-- The ten Nigeria guides (spec §8, week 6). Seeded for review, not published:
+-- publishing needs a second staff member (§3.9), and the facts about the
+-- Nigeria Chess Federation's process must be checked against what it does
+-- today. A seed never overwrites an article an editor has touched.
+-- -----------------------------------------------------------------------------
+insert into public.articles (country, kind, slug, title, summary, body_md, steps, action, status) values
+('NG', 'guide', 'get-your-fide-id', 'Get your FIDE ID',
+ 'Your FIDE ID is your number for life in rated chess. Here is how a Nigerian player gets one.',
+ $md$A FIDE ID is the number FIDE, the world chess federation, gives every registered player. It stays the same for your whole chess life, over the board and online, and every rated result you ever play is filed under it.
+
+You don't apply to FIDE yourself. Your national federation registers you, and in Nigeria that is the Nigeria Chess Federation (NCF). Most players are registered when they first enter a FIDE-rated tournament: the organiser sends your details to the federation, and the federation enters you in FIDE's database.
+
+**Before you do anything, check you don't already have one.** Search your name on FIDE's ratings site. Players who once entered a rated event often have an ID they have forgotten. Look for the federation code NGR.
+
+Once you have your ID, link it on Ocheso so it counts towards your Index.$md$,
+ '[{"id":"search","text":"Search your name on ratings.fide.com to check you aren''t already registered","action":{"label":"Search FIDE","href":"https://ratings.fide.com/"}},
+   {"id":"ncf","text":"Become a registered member of the Nigeria Chess Federation (see our guide)","action":{"label":"Read the guide","href":"/academy/guides/ncf-membership"}},
+   {"id":"event","text":"Enter a FIDE-rated tournament: the organiser asks for your details and the federation registers you","action":{"label":"Find an event","href":"/academy/events"}},
+   {"id":"link","text":"Link your FIDE ID on Ocheso","action":{"label":"Link ratings","href":"/academy/ratings"}}]',
+ '{"label":"Link your FIDE ID","href":"/academy/ratings"}', 'review'),
+
+('NG', 'guide', 'ncf-membership', 'Join the Nigeria Chess Federation',
+ 'Federation membership is what puts you in the system: rated events, your FIDE ID, national selection.',
+ $md$The Nigeria Chess Federation (NCF) is Nigeria's member of FIDE. It registers Nigerian players with FIDE, sanctions rated tournaments and picks national teams.
+
+Membership usually runs through your **state chess association**, which knows the current form, fee and timetable. Federation rules and fees change, so take them from the federation or your state association, not from a forum post.
+
+What you will normally be asked for:
+
+- your full legal name, exactly as it should appear on FIDE's list;
+- your date of birth;
+- a photo and contact details;
+- the season's membership fee.
+
+Keep the receipt. Organisers of rated events may ask whether you are a registered member.$md$,
+ '[{"id":"state","text":"Find your state chess association and ask for the current registration form and fee"},
+   {"id":"site","text":"Check the federation''s own website for national announcements","action":{"label":"Open the NCF site","href":"https://nigeriachessfederation.com/"}},
+   {"id":"name","text":"Register with your legal name spelled exactly as you want it on the FIDE list"},
+   {"id":"receipt","text":"Keep your receipt or membership number for tournament entries"}]',
+ null, 'review'),
+
+('NG', 'guide', 'first-rated-event', 'Play your first rated event',
+ 'What to expect at a FIDE-rated tournament in Nigeria, from entry to your first published rating.',
+ $md$A FIDE-rated event is an ordinary tournament whose results are sent to FIDE. You don't need a rating to play one: unrated players are welcome, and this is how ratings begin.
+
+**Before:** register early, bring your federation membership details, and confirm the time control. Classical, rapid and blitz each have their own rating.
+
+**At the board:** you write your moves down in classical games, you shake hands, and you stop the clock only to call the arbiter. If something goes wrong, raise your hand and wait for the arbiter. Don't argue with your opponent.
+
+**After:** the organiser reports the results. Your first rating appears on FIDE's list once you have enough rated results. Under the rules in force since March 2024, a new rating must be at least 1400, and results from up to 26 months can be pooled to reach it. Your games against unrated players don't count towards it, so a tournament with rated opponents helps.$md$,
+ '[{"id":"find","text":"Choose a rated event near you","action":{"label":"See events","href":"/academy/events"}},
+   {"id":"enter","text":"Enter early and confirm the time control"},
+   {"id":"notation","text":"Practise writing your moves down: classical games need a scoresheet"},
+   {"id":"play","text":"Play every round. Withdrawals can cost you results"},
+   {"id":"check","text":"A month or two later, check your FIDE profile for the results"}]',
+ '{"label":"Find a rated event","href":"/academy/events"}', 'review'),
+
+('NG', 'guide', 'reading-your-fide-profile', 'Read your FIDE profile',
+ 'Standard, rapid, blitz, K-factor, games played: what every line on your FIDE profile means.',
+ $md$Your FIDE profile on ratings.fide.com is public. Here is what it shows.
+
+- **Standard, Rapid, Blitz:** three separate ratings. Standard is classical chess, the slowest and the one titles are based on.
+- **Federation:** NGR for Nigeria.
+- **B-Year:** your year of birth. Juniors are rated with a bigger swing.
+- **Title:** CM, FM, IM, GM and the women's titles, if you have one.
+- **Rating history:** one figure a month. Results are added when the list is published, so a tournament can take a month or two to show.
+- **Games:** each rated game, with your opponent's rating and your change.
+
+Your K-factor decides how far one game moves your rating: higher for new and junior players, lower once you are established. The exact values are in FIDE's rating regulations.
+
+On Ocheso, a verified FIDE rating weighs most heavily in your Index.$md$,
+ '[{"id":"open","text":"Open your profile on ratings.fide.com","action":{"label":"Open FIDE ratings","href":"https://ratings.fide.com/"}},
+   {"id":"history","text":"Look at your rating history and the last event that counted"},
+   {"id":"link","text":"Link it on Ocheso so it feeds your Index","action":{"label":"Link ratings","href":"/academy/ratings"}}]',
+ null, 'review'),
+
+(null, 'guide', 'ocheso-index-explained', 'The Ocheso Index, explained',
+ 'One number for your strength, from every rating you link, and how sure we are about it.',
+ $md$Most players have several ratings: Chess.com, Lichess, FIDE, perhaps a national one. They don't agree, because each pool is different. The **Ocheso Index** turns them into one number on a single scale, so you can see where you stand and track your progress.
+
+- **Sources:** each linked rating is mapped onto the same scale and weighted. A verified FIDE rating counts most, then classical and rapid ratings with plenty of games.
+- **Confidence:** low, medium or high, from how many rated games stand behind the number and how recent they are.
+- **Level:** the Index puts you on a ladder of levels, so lessons, homework and goals can be pitched at the right point.
+
+The Index updates when your linked ratings refresh and when you play rated games on Ocheso. It is a guide, not a title. Only FIDE gives titles.$md$,
+ '[{"id":"link","text":"Link at least one rating","action":{"label":"Link ratings","href":"/academy/ratings"}},
+   {"id":"goal","text":"Set an Index goal with a date","action":{"label":"Set a goal","href":"/academy/goals"}}]',
+ '{"label":"See your Index","href":"/academy/ratings"}', 'review'),
+
+(null, 'guide', 'choosing-a-coach', 'Choose a coach',
+ 'Rating isn''t everything. How to pick a coach who will actually make you better.',
+ $md$A strong player isn't always a good teacher. When you compare coaches, look at:
+
+- **Student progress:** where it shows, the median Index gain of a coach's regular students is the best single sign.
+- **Reviews:** read what students at your level say, not just the stars.
+- **Reliability:** coaches who cancel or miss lessons rank lower.
+- **Fit:** language, time zone, and whether they teach players at your level.
+
+**Book a trial lesson first.** It costs less, and you will know in 30 minutes whether the coach listens, explains clearly and gives you something to work on.
+
+Every lesson is paid through Ocheso and held until after it ends. If a lesson doesn't happen as booked, you can report it or raise a dispute.$md$,
+ '[{"id":"browse","text":"Browse coaches at your level","action":{"label":"Find a coach","href":"/academy/coaches"}},
+   {"id":"trial","text":"Book a trial lesson"},
+   {"id":"decide","text":"After the trial, decide: book regular lessons or try another coach"}]',
+ '{"label":"Find a coach","href":"/academy/coaches"}', 'review'),
+
+(null, 'guide', 'preparing-for-a-lesson', 'Prepare for a lesson',
+ 'Ten minutes of preparation doubles what you get from an hour with a coach.',
+ $md$Your coach can only work with what you bring. Before each lesson:
+
+1. **Bring two or three of your own games**, ideally losses, with a note of where you felt lost.
+2. **Do the homework**, or say honestly that you didn't. Both are useful.
+3. **Test your video and audio** ten minutes early. The link appears in the lesson room 15 minutes before the start.
+4. **Have a board or the lesson room open**, and something to write on.
+
+After the lesson, write down the one idea you will try in your next games. That is what turns a lesson into rating points.$md$,
+ '[{"id":"games","text":"Pick two or three of your recent games to show your coach"},
+   {"id":"homework","text":"Finish or review your homework","action":{"label":"My lessons","href":"/academy/lessons"}},
+   {"id":"tech","text":"Check your camera, microphone and connection"},
+   {"id":"note","text":"After the lesson, write down one idea to try"}]',
+ null, 'review'),
+
+(null, 'guide', 'how-titles-work', 'How chess titles work',
+ 'CM, FM, IM, GM and the women''s titles: what each needs, and why rating alone isn''t enough.',
+ $md$FIDE awards titles for life. The main ones, from the top:
+
+- **Grandmaster (GM)** and **International Master (IM):** a peak rating (2500 for GM, 2400 for IM) **and** norms, which are outstanding results in tournaments that meet strict conditions on opponents and titles.
+- **FIDE Master (FM)** and **Candidate Master (CM):** a rating threshold alone (2300 and 2200), or certain results at continental and world events.
+- **Women's titles (WGM, WIM, WFM, WCM)** follow the same pattern at lower thresholds. Women may also earn any open title.
+
+The thresholds refer to the standard (classical) rating. Some championships give titles directly. FIDE publishes the full Title Regulations in its handbook, and they are updated from time to time, so check there before you plan around a norm.
+
+A title fee is paid through your federation when the title is confirmed.$md$,
+ '[{"id":"rules","text":"Read FIDE''s Title Regulations in the handbook","action":{"label":"FIDE handbook","href":"https://handbook.fide.com/"}},
+   {"id":"goal","text":"Set a FIDE rating goal on Ocheso","action":{"label":"Set a goal","href":"/academy/goals"}}]',
+ null, 'review'),
+
+('NG', 'guide', 'becoming-a-fide-arbiter', 'Become a FIDE arbiter',
+ 'Arbiters run rated chess. The route from a federation seminar to the FIDE Arbiter title.',
+ $md$Every rated tournament needs arbiters. It is respected work, it pays at bigger events, and Nigeria needs more of it.
+
+The usual route:
+
+1. **National Arbiter:** your federation trains and licenses arbiters for national events. Ask the Nigeria Chess Federation or your state association about the next course.
+2. **FIDE Arbiters' Seminar and exam:** FIDE's Arbiters' Commission runs seminars, many of them online, including ones organised for Nigeria. You need to pass the exam.
+3. **Norms:** you then act as an arbiter at qualifying rated events and collect norms.
+4. **The FA title:** with the exam, the norms and your federation's application, FIDE can award the FIDE Arbiter title. International Arbiter follows the same pattern at a higher level.
+
+The exact requirements are in FIDE's Arbiter regulations, and FIDE's Arbiters' Commission lists upcoming seminars.$md$,
+ '[{"id":"local","text":"Ask your state association about the next national arbiter course"},
+   {"id":"laws","text":"Study the FIDE Laws of Chess, especially the competition rules","action":{"label":"FIDE handbook","href":"https://handbook.fide.com/"}},
+   {"id":"seminar","text":"Find an upcoming FIDE Arbiters'' Seminar","action":{"label":"Arbiters'' Commission","href":"https://arbiters.fide.com/"}},
+   {"id":"norms","text":"Work rated events to collect your norms"}]',
+ null, 'review'),
+
+('NG', 'guide', 'becoming-a-fide-trainer', 'Become a FIDE trainer',
+ 'From Developmental Instructor to FIDE Trainer: the certificates coaches can earn.',
+ $md$FIDE's Trainers' Commission certifies coaches. The titles, from the first step up:
+
+- **Developmental Instructor (DI)**
+- **National Instructor (NI)**
+- **FIDE Instructor (FI)**
+- **FIDE Trainer (FT)**
+- **FIDE Senior Trainer (FST)**
+
+Each needs a seminar, an exam or assessment, and, for the higher ones, a playing strength and a record of students' results. A FIDE title of your own isn't required for the first levels.
+
+On Ocheso, a trainer certificate shows on your coach page, but students choose by results: how much your students improve matters most in the ranking. The Trainers' Commission publishes seminars and the current requirements.$md$,
+ '[{"id":"seminar","text":"Look for an upcoming FIDE trainers'' seminar","action":{"label":"FIDE Trainers'' Commission","href":"https://trainers.fide.com/"}},
+   {"id":"coach","text":"Start coaching on Ocheso","action":{"label":"Coach Studio","href":"/academy/coach"}}]',
+ '{"label":"Coach on Ocheso","href":"/academy/coach"}', 'review')
+on conflict (slug) do nothing;
+
+-- =============================================================================
 -- The dispatcher (spec §4.3)
 -- =============================================================================
 -- Requests the API signs for the academy: Paystack settlement, payouts, link
@@ -3874,7 +5198,8 @@ begin
                                      'ac-tick-holds', 'ac-tick-complete', 'ac-tick-release',
                                      'ac-refund-started', 'ac-refund-result', 'ac-payout-account', 'ac-payout-build',
                                      'ac-payout-claim', 'ac-payout-sent', 'ac-payout-result', 'ac-tick-reminders',
-                                     'ac-tick-pending', 'ac-tick-open', 'ac-tick-audit', 'ac-tick-due']) then
+                                     'ac-tick-pending', 'ac-tick-open', 'ac-tick-audit', 'ac-tick-due',
+                                     'ac-tick-goals']) then
     raise exception 'that request is for something else' using errcode = '28000';
   end if;
   case k
@@ -3922,6 +5247,8 @@ begin
       return private.ac_tick_audit(body);
     when 'ac-tick-due' then
       return private.ac_tick_due(body);
+    when 'ac-tick-goals' then
+      return private.ac_tick_goals(body);
   end case;
 end $$;
 

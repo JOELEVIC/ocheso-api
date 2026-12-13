@@ -369,6 +369,28 @@ def _academy(template: str, data: dict) -> dict:
                         "Most banks show it within a few hours. "
                         f"Reference: {data.get('reference') or '-'}."],
                        ("Coach Studio", f"{settings.SITE_URL}/academy/coach"), "Ocheso Academy")
+    if template == "academy_homework":
+        what = {"study": "something to study", "play_rated": "rated games to play",
+                "position": "a position to solve"}.get(data.get("kind"), "homework")
+        due = when(data.get("due_at"), data.get("timezone"), "en") if data.get("due_at") else ""
+        return _notice(f"Homework from {data.get('with') or 'your coach'}",
+                       [f"{data.get('with') or 'Your coach'} set you {what}" + (f", due {due}." if due else "."),
+                        "It's in My lessons, with the lesson it goes with."],
+                       lessons, "Ocheso Academy")
+    if template == "academy_goal":
+        metric = {"index": "Ocheso Index", "ocheso_rating": "Ocheso rating", "fide_rating": "FIDE rating",
+                  "level": "level", "first_fide_rating": "first FIDE rating"}.get(data.get("metric"), "goal")
+        if data.get("metric") == "first_fide_rating":
+            head, line = "You have a FIDE rating", "Your first FIDE rating is on the list. That was your goal, and you reached it."
+        else:
+            pool = f" {data['pool']}" if data.get("pool") else ""
+            head = f"Goal reached: {metric}{pool} {data.get('target')}"
+            line = f"You set out to reach {data.get('target')} and you're at {data.get('value')}"
+            if data.get("baseline"):
+                line += f", up from {data['baseline']}"
+            line += f" in {data['days']} days." if data.get("days") else "."
+        return _notice(head, [line, "Set the next one while it's fresh."],
+                       ("Your goals", f"{settings.SITE_URL}/academy/goals"), "Ocheso Academy")
     if template == "academy_refund":
         amount = naira(data.get("amount_minor"), data.get("currency") or "NGN")
         if data.get("to") == "card":

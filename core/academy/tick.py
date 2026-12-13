@@ -48,6 +48,8 @@ def _run(job: str, call: Call) -> Any:
         return call("ac-tick-release", {})
     if job == "reminders":
         return call("ac-tick-reminders", {})
+    if job == "goals":
+        return call("ac-tick-goals", {})
     if job == "pending":
         return _pending(call)
     if job == "open":
