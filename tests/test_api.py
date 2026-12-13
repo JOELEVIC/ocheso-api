@@ -252,8 +252,9 @@ def test_health_claims_only_what_it_checks(monkeypatch, key, sender, mail):
     monkeypatch.setattr(settings, "MAIL_FROM", sender)
     monkeypatch.setattr(settings, "ACADEMY_ENABLED", False)
     monkeypatch.setattr(settings, "PAYSTACK_SECRET_KEY", "")
+    monkeypatch.setattr(settings, "RESEND_INBOUND_KEY", "")
     assert client.get("/health").json() == {"ok": True, "service": "ocheso-api", "mail": mail,
-                                            "academy": "off", "paystack": "off"}
+                                            "academy": "off", "paystack": "off", "inbound": "off"}
 
 
 def test_rows_takes_a_single_row_function_result():

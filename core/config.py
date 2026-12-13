@@ -42,6 +42,17 @@ class Settings(BaseSettings):
     MAIL_FROM: str = ""
     RESEND_API_URL: str = "https://api.resend.com"
 
+    # Inbound mail (core/inbound.py): Resend receives ocheso.com's mail and
+    # calls /v1/inbound/resend; each address listed in INBOUND_FORWARDS is sent
+    # on to its mailbox ("admin@ocheso.com=someone@gmail.com,..."). The key must
+    # be a FULL access Resend key - reading a received email needs it, and the
+    # send-only RESEND_API_KEY can't. The secret is the webhook's whsec_ one.
+    # Any of the three missing and the route answers 503: nothing is dropped,
+    # Resend keeps the mail in its inbox and retries the webhook.
+    RESEND_INBOUND_KEY: str = ""
+    RESEND_WEBHOOK_SECRET: str = ""
+    INBOUND_FORWARDS: str = ""
+
     # Ocheso Academy (docs/OCHESO_ACADEMY_SPEC.md). Off by default: until it is
     # on, every /v1/academy route answers 503 academy_off, so nothing half-built
     # is reachable in production. Its database is db/academy.sql.
@@ -98,6 +109,20 @@ class Settings(BaseSettings):
     @property
     def mail_on(self) -> bool:
         return bool(self.RESEND_API_KEY and self.MAIL_FROM)
+
+    @property
+    def forwards(self) -> dict[str, str]:
+        """INBOUND_FORWARDS as {our address: where it goes}, both lower-cased."""
+        out: dict[str, str] = {}
+        for pair in self.INBOUND_FORWARDS.split(","):
+            ours, _, dest = pair.partition("=")
+            if ours.strip() and dest.strip():
+                out[ours.strip().lower()] = dest.strip().lower()
+        return out
+
+    @property
+    def inbound_on(self) -> bool:
+        return bool(self.RESEND_INBOUND_KEY and self.RESEND_WEBHOOK_SECRET and self.forwards)
 
 
 def _is_privileged(key: str) -> bool:
