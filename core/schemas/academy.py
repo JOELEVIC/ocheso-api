@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Literal, Optional
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -147,3 +149,47 @@ class CoachStatusIn(BaseModel):
 
     status: Literal["paused", "removed"]
     note: str = Field(min_length=1, max_length=500)
+
+
+# -----------------------------------------------------------------------------
+# Lessons and money (week 4)
+# -----------------------------------------------------------------------------
+class HoldIn(BaseModel):
+    """Hold a time with a coach for 15 minutes while you pay."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    coach_id: UUID
+    starts_at: datetime
+    minutes: Literal[30, 45, 60, 90]
+    kind: Literal["regular", "trial"] = "regular"
+
+
+class PayIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    method: Literal["paystack", "credit"] = "paystack"
+
+
+class DisputeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class LessonUpdate(BaseModel):
+    """The coach's own notes and the video link (shown 15 minutes before)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    video_link: Optional[str] = Field(default=None, pattern=r"^(https://\S{4,250})?$")
+    coach_notes: Optional[str] = Field(default=None, max_length=4000)
+
+
+class DisputeDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: Literal["release", "refund", "split"]
+    # The student's share of a split, in basis points (5000 = half).
+    student_bps: Optional[int] = Field(default=None, ge=1, le=9999)
+    note: Optional[str] = Field(default=None, max_length=500)

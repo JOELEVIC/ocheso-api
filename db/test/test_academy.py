@@ -633,4 +633,190 @@ allowed("the coach role goes with it", f"select 'coach' = any(roles) from academ
 denied("a removed coach can't be listed again", f"select academy_list_coach('{ADULT}')", ADMIN2, "not_in_review")
 allowed("their invite link stops working", f"select academy_invite('{code}') is null", ANON, "t")
 
+# -----------------------------------------------------------------------------
+# Week 4: lessons and money
+# -----------------------------------------------------------------------------
+COACH, PUPIL, PUPIL2 = C2, EDGE, C3
+
+
+def at(days: int, hour: float) -> str:
+    """A time `days` from today at `hour` o'clock in Lagos (the coach's zone)."""
+    return (f"((date_trunc('day', now() at time zone 'Africa/Lagos') + interval '{days} days'"
+            f" + make_interval(mins => {int(hour * 60)})) at time zone 'Africa/Lagos')")
+
+
+def hold(who: str, days: int, hour: float, minutes: int = 60, kind: str = "regular") -> str:
+    return f"select academy_hold_lesson('{COACH}', {at(days, hour)}, {minutes}, '{kind}')"
+
+
+def balance(kind: str, owner: str | None) -> str:
+    own = f"'{owner}'" if owner else "null"
+    return value(f"select -private.ac_balance('{kind}', {own}, 'NGN')")
+
+
+def books_balance() -> bool:
+    return value("select count(*) from (select txn_id from private.ledger_entries group by txn_id, currency "
+                 "having sum(amount_minor) <> 0) x") == "0" and \
+        value("select coalesce(sum(amount_minor), 0) from private.ledger_entries") == "0"
+
+
+def settle(ref: str, amount: int, fees: int = 0) -> str:
+    return (f"select academy_call({signed('ac-settle', {'reference': ref, 'verified': {'amount': amount, 'currency': 'NGN', 'id': 'tx-' + ref, 'fees': fees, 'channel': 'card'}})})")
+
+
+value("update academy_countries set payments_on = true, vat_bps = 750 where code = 'NG'")
+value(f"update coaches set lesson_minutes = '{{30,60}}', trial_price_minor = 300000 where profile_id = '{COACH}'")
+value(f"insert into coach_availability (coach_id, weekday, start_min, end_min) "
+      f"select '{COACH}', d, 0, 1440 from generate_series(0, 6) d on conflict do nothing")
+
+denied("anon can't hold a lesson", hold(ANON, 3, 10), ANON)
+lesson = json.loads(allowed("a student holds an hour", hold(PUPIL, 3, 10), PUPIL) or "{}")
+L1 = lesson.get("id", "")
+check("the hold is priced from the hourly rate", lesson.get("price_minor") == 600000 and lesson.get("status") == "held",
+      str(lesson))
+denied("the same time can't be held twice", hold(PUPIL2, 3, 10), PUPIL2, "slot_unavailable")
+denied("nor an overlapping half hour", hold(PUPIL2, 3, 10.5, 30), PUPIL2, "slot_unavailable")
+denied("a length the coach doesn't teach", hold(PUPIL2, 3, 14, 45), PUPIL2, "invalid_length")
+denied("less than 12 hours ahead", f"select academy_hold_lesson('{COACH}', now() + interval '2 hours', 60)", PUPIL2,
+       "too_soon")
+denied("a coach can't book themselves", hold(COACH, 3, 16), COACH, "own_lesson")
+ok, out = sql(f"insert into lessons (coach_id, student_id, kind, during, minutes, price_minor, currency, country, status)"
+              f" select coach_id, '{PUPIL2}', kind, during, minutes, price_minor, currency, country, 'booked' "
+              f"from lessons where id = '{L1}'")
+check("the database itself refuses a double booking", not ok and "no_double_booking" in out, out)
+
+denied("someone else can't pay for my lesson", f"select academy_payment_start('{L1}')", PUPIL2, "not_found")
+start = json.loads(allowed("the student starts paying", f"select academy_payment_start('{L1}')", PUPIL) or "{}")
+REF = start.get("reference", "")
+check("a payment reference is made", REF.startswith("OCH-") and start.get("charge_minor") == 600000, str(start))
+check("the checkout knows the payer's email", start.get("email") == "edge@academy.test", str(start))
+denied("a settle that doesn't match the amount is refused", settle(REF, 500000), ANON, "amount_mismatch")
+denied("the settler can't be called directly",
+       f"select private.ac_settle_payment('{{\"reference\": \"{REF}\"}}'::jsonb)", PUPIL)
+allowed("a verified payment settles and books", settle(REF, 600000, 9000) + " ->> 'outcome'", ANON, "booked")
+allowed("settling again changes nothing", settle(REF, 600000, 9000) + " ->> 'status'", ANON, "already_settled")
+allowed("the lesson is booked", f"select status from lessons where id = '{L1}'", PUPIL, "booked")
+check("escrow holds the whole price", balance("escrow", L1) == "600000", balance("escrow", L1))
+check("Paystack's fee is our cost", value("select private.ac_balance('provider_fees', null, 'NGN')") == "9000")
+check("the books balance after a payment", books_balance())
+allowed("the payer reads the payment", f"select academy_payment('{REF}') ->> 'status'", PUPIL, "success")
+allowed("nobody else does", f"select academy_payment('{REF}') is null", PUPIL2, "t")
+allowed("the coach sees the lesson as theirs", "select academy_lessons() -> 0 ->> 'role'", COACH, "coach")
+allowed("another student can't read it", f"select count(*) from lessons where id = '{L1}'", PUPIL2, "0")
+allowed("nor its payment", f"select count(*) from payments where reference = '{REF}'", PUPIL2, "0")
+denied("nobody reads the ledger directly", "select count(*) from private.ledger_entries", PUPIL)
+
+# Cancelling in time puts the money back as credit; the time opens again.
+L2 = json.loads(allowed("the student holds another hour", hold(PUPIL, 4, 10), PUPIL) or "{}").get("id", "")
+denied("credit can't pay what it doesn't cover", f"select academy_pay_by_credit('{L2}')", PUPIL, "not_enough_credit")
+allowed("the student cancels a day ahead", f"select academy_cancel_lesson('{L1}') ->> 'refund'", PUPIL, "credit")
+check("the price is now the student's credit", balance("student_credit", PUPIL) == "600000",
+      balance("student_credit", PUPIL))
+allowed("the time is free again", hold(PUPIL2, 3, 10) + " ->> 'status'", PUPIL2, "held")
+allowed("credit pays for a lesson", f"select academy_pay_by_credit('{L2}') ->> 'status'", PUPIL, "booked")
+check("and is spent", balance("student_credit", PUPIL) == "0", balance("student_credit", PUPIL))
+check("the books balance after credit", books_balance())
+
+# Trials: half price, once per coach.
+trial = json.loads(allowed("a trial is held", hold(PUPIL, 5, 10, 60, "trial"), PUPIL) or "{}")
+check("at the trial price", trial.get("price_minor") == 300000, str(trial))
+denied("a second trial with the same coach", hold(PUPIL, 6, 10, 60, "trial"), PUPIL, "trial_used")
+allowed("an unpaid hold is simply let go", f"select academy_cancel_lesson('{trial.get('id')}') ->> 'status'",
+        PUPIL, "let_go")
+
+# A hold nobody paid for in time: the tick asks for a last verify, then lets it go;
+# money that arrives after that becomes credit.
+L3 = value(f"select id from lessons where student_id = '{PUPIL2}' and status = 'held'")
+REF3 = json.loads(allowed("the second student starts paying", f"select academy_payment_start('{L3}')", PUPIL2) or "{}") \
+    .get("reference", "")
+value(f"update lessons set hold_until = now() - interval '1 minute' where id = '{L3}'")
+denied("an expired hold can't start a payment", f"select academy_payment_start('{L3}')", PUPIL2, "hold_expired")
+allowed("the tick asks to verify open payments first",
+        f"select academy_call({signed('ac-tick-holds', {})}) -> 'verify_first' ->> 0", ANON, REF3)
+allowed("then lets the hold go", f"select academy_call({signed('ac-tick-holds', {'verified': True})}) ->> 'released_holds'",
+        ANON, "1")
+allowed("a payment that lands later becomes credit", settle(REF3, 600000, 9000) + " ->> 'outcome'", ANON,
+        "slot_lost_credited")
+check("as the student's credit", balance("student_credit", PUPIL2) == "600000", balance("student_credit", PUPIL2))
+allowed("the student is told", f"select academy_payment('{REF3}') ->> 'outcome'", PUPIL2, "slot_lost_credited")
+
+# The lesson happens: completed, then released 24 hours later, less commission.
+value(f"update lessons set during = tstzrange(now() - interval '80 minutes', now() - interval '20 minutes') "
+      f"where id = '{L2}'")
+allowed("the tick completes a finished lesson", f"select academy_call({signed('ac-tick-complete', {})}) ->> 'completed'",
+        ANON, "1")
+allowed("too early to release", f"select academy_call({signed('ac-tick-release', {})}) ->> 'released'", ANON, "0")
+value(f"update lessons set during = tstzrange(now() - interval '26 hours', now() - interval '25 hours') where id = '{L2}'")
+allowed("released a day after", f"select academy_call({signed('ac-tick-release', {})}) ->> 'released'", ANON, "1")
+check("a new coach keeps 75%", balance("coach_payable", COACH) == "450000", balance("coach_payable", COACH))
+check("VAT is carved out of the commission", balance("vat_payable", None) == "10465", balance("vat_payable", None))
+check("the rest is revenue", balance("platform_revenue", None) == "139535", balance("platform_revenue", None))
+allowed("the commission is kept on the lesson", f"select commission_bps from lessons where id = '{L2}'", COACH, "2500")
+check("the hour counts toward the coach's tier",
+      value(f"select hours_taught from coaches where profile_id = '{COACH}'") in ("1", "1.0", "1.00"))
+check("the books balance after a release", books_balance())
+allowed("the coach sees what they're owed",
+        "select (select x ->> 'amount_minor' from jsonb_array_elements(academy_balances()) x "
+        "where x ->> 'kind' = 'coach_payable')", COACH, "450000")
+
+# Commission tiers, and the invited rate.
+value(f"update coaches set hours_taught = 20 where profile_id = '{COACH}'")
+check("20 hours taught: 20%", value(f"select private.ac_commission_bps('{L2}')") == "2000")
+value(f"update coaches set hours_taught = 100 where profile_id = '{COACH}'")
+check("100 hours taught: 15%", value(f"select private.ac_commission_bps('{L2}')") == "1500")
+value(f"set session_replication_role = replica; update academy_members set invited_by = '{COACH}' where profile_id = '{PUPIL}'")
+check("a student the coach brought in: 10%", value(f"select private.ac_commission_bps('{L2}')") == "1000")
+value(f"set session_replication_role = replica; update academy_members set invited_by = null where profile_id = '{PUPIL}'")
+value(f"update coaches set hours_taught = 1 where profile_id = '{COACH}'")
+
+# A no-show, disputed, then split by support.
+L4 = json.loads(allowed("the second student books with credit", hold(PUPIL2, 7, 10), PUPIL2) or "{}").get("id", "")
+allowed("and pays from it", f"select academy_pay_by_credit('{L4}') ->> 'status'", PUPIL2, "booked")
+denied("a no-show can't be reported before the lesson", f"select academy_report_no_show('{L4}')", COACH,
+       "report_window_closed")
+denied("nor can a lesson be disputed", f"select academy_dispute_lesson('{L4}', 'x')", PUPIL2, "dispute_window_closed")
+value(f"update lessons set during = tstzrange(now() - interval '90 minutes', now() - interval '30 minutes') "
+      f"where id = '{L4}'")
+denied("a stranger can't report it", f"select academy_report_no_show('{L4}')", PUPIL, "not_found")
+allowed("the coach reports the student didn't come", f"select academy_report_no_show('{L4}') ->> 'status'", COACH,
+        "no_show_student")
+denied("a dispute needs a reason", f"select academy_dispute_lesson('{L4}', ' ')", PUPIL2, "reason_required")
+allowed("the student disputes it", f"select academy_dispute_lesson('{L4}', 'I was there, the coach was not') ->> 'status'",
+        PUPIL2, "disputed")
+allowed("the release tick leaves a disputed lesson alone",
+        f"select academy_call({signed('ac-tick-release', {})}) ->> 'released'", ANON, "0")
+allowed("Nigeria's support sees it", "select jsonb_array_length(academy_lesson_queue())", SUPPORT_NG, "1")
+denied("Ghana's support can't decide it", f"select academy_decide_dispute('{L4}', 'refund')", SUPPORT_GH, "staff_only")
+denied("students can't open the queue", "select academy_lesson_queue()", PUPIL2, "staff_only")
+denied("a split needs a share", f"select academy_decide_dispute('{L4}', 'split')", SUPPORT_NG, "invalid_split")
+allowed("support splits it half and half", f"select academy_decide_dispute('{L4}', 'split', 5000) ->> 'status'",
+        SUPPORT_NG, "released")
+check("half back to the student", balance("student_credit", PUPIL2) == "300000", balance("student_credit", PUPIL2))
+check("the coach gets the rest less commission", balance("coach_payable", COACH) == "675000",
+      balance("coach_payable", COACH))
+check("escrow is empty", balance("escrow", L4) == "0", balance("escrow", L4))
+check("the books balance after a split", books_balance())
+
+# Three coach cancellations in 30 days pause the listing.
+for d in (8, 9, 10):
+    lid = json.loads(allowed(f"a lesson on day {d}", hold(PUPIL2, d, 10, 30), PUPIL2) or "{}").get("id", "")
+    allowed(f"paid on day {d}", f"select academy_pay_by_credit('{lid}') ->> 'status'", PUPIL2, "booked")
+    allowed(f"the coach cancels day {d}", f"select academy_cancel_lesson('{lid}') ->> 'status'", COACH, "cancelled_coach")
+allowed("after the third the coach is paused", f"select status from coaches where profile_id = '{COACH}'", COACH, "paused")
+check("every cancelled lesson went back to credit", balance("student_credit", PUPIL2) == "300000",
+      balance("student_credit", PUPIL2))
+
+# Webhook deliveries are remembered, so a retry is a no-op.
+allowed("a delivery not yet seen", f"select academy_call({signed('ac-webhook-seen', {'event': 'charge.success', 'key': REF, 'peek': True})}) ->> 'seen'", ANON, "false")
+allowed("is recorded", f"select academy_call({signed('ac-webhook-seen', {'event': 'charge.success', 'key': REF})}) ->> 'first'", ANON, "true")
+allowed("and then known", f"select academy_call({signed('ac-webhook-seen', {'event': 'charge.success', 'key': REF, 'peek': True})}) ->> 'seen'", ANON, "true")
+allowed("a second record is not the first", f"select academy_call({signed('ac-webhook-seen', {'event': 'charge.success', 'key': REF})}) ->> 'first'", ANON, "false")
+
+# The ledger itself.
+ok, out = sql("update private.ledger_entries set amount_minor = amount_minor + 1")
+check("ledger entries can't be changed", not ok and "append-only" in out, out)
+ok, out = sql("select private.ac_post('NGN', 'bad', '[{\"kind\": \"provider_fees\", \"amount\": 5}]'::jsonb)")
+check("an unbalanced transaction is refused", not ok and "does not balance" in out, out)
+check("the books balance at the end", books_balance())
+
 sys.exit(1 if report() else 0)

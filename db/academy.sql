@@ -2154,6 +2154,944 @@ grant execute on function public.academy_coach_page(text) to anon, authenticated
 grant execute on function public.academy_invite(text) to anon, authenticated;
 
 -- =============================================================================
+-- Lessons and money (week 4, spec §3.6 and §3.7)
+-- =============================================================================
+-- A student holds a slot (15 minutes to pay), pays by Paystack or with
+-- credit, and the lesson is booked. Money sits in escrow for that lesson
+-- until it is released to the coach (24 hours after the lesson, less
+-- commission), refunded to the student's credit, or split by support.
+--
+-- Every movement of money is one balanced transaction in a double-entry
+-- ledger (private.ledger_*): amounts are signed, debits positive, each
+-- transaction sums to zero per currency (a deferred constraint trigger), and
+-- nothing is ever updated or deleted. Liabilities (escrow, what we owe a
+-- coach, a student's credit) therefore carry negative balances.
+--
+-- One settler: private.ac_settle_payment is the only code that marks a
+-- Paystack payment successful, by compare-and-set, after the API has verified
+-- the transaction with Paystack itself. A webhook is only a reason to verify.
+do $$ begin
+  create type public.academy_lesson_status as enum
+    ('held', 'booked', 'completed', 'cancelled_student', 'cancelled_coach',
+     'no_show_student', 'no_show_coach', 'disputed', 'refunded', 'released');
+exception when duplicate_object then null; end $$;
+
+create table if not exists public.lessons (
+  id             uuid primary key default gen_random_uuid(),
+  coach_id       uuid not null references public.coaches(profile_id),
+  student_id     uuid not null references public.academy_members(profile_id),
+  kind           text not null check (kind in ('trial', 'regular')),
+  during         tstzrange not null check (not isempty(during) and not lower_inf(during) and not upper_inf(during)),
+  minutes        int not null check (minutes in (30, 45, 60, 90)),
+  price_minor    bigint not null check (price_minor > 0),
+  currency       text not null check (currency ~ '^[A-Z]{3}$'),
+  country        text not null check (country ~ '^[A-Z]{2}$'),
+  status         public.academy_lesson_status not null default 'held',
+  -- A held slot is let go 15 minutes after the hold, unpaid (the tick).
+  hold_until     timestamptz,
+  payment_id     uuid,
+  commission_bps int check (commission_bps between 0 and 10000),
+  released_at    timestamptz,
+  -- When the lesson's money last left escrow: released, refunded or split.
+  settled_at     timestamptz,
+  video_link     text check (video_link ~ '^https://\S{4,250}$'),
+  coach_notes    text check (char_length(coach_notes) <= 4000),
+  dispute_reason text check (char_length(dispute_reason) <= 1000),
+  disputed_by    uuid,
+  dispute_decided_by uuid,
+  dispute_outcome text,
+  cancelled_at   timestamptz,
+  cancelled_by   uuid,
+  created_at     timestamptz not null default now(),
+  updated_at     timestamptz not null default now(),
+  check (coach_id <> student_id),
+  -- Double booking is a database fact: no two live lessons of one coach overlap.
+  constraint no_double_booking exclude using gist
+    (coach_id with =, during with &&) where (status in ('held', 'booked', 'completed', 'disputed'))
+);
+create index if not exists lessons_student on public.lessons (student_id, lower(during));
+create index if not exists lessons_coach on public.lessons (coach_id, lower(during));
+create index if not exists lessons_status on public.lessons (status, upper(during));
+
+drop trigger if exists lessons_touch on public.lessons;
+create trigger lessons_touch before update on public.lessons
+  for each row execute function public.touch_updated_at();
+
+create table if not exists public.payments (
+  id                 uuid primary key default gen_random_uuid(),
+  reference          text unique not null,
+  provider           text not null check (provider in ('paystack', 'credit')),
+  country            text not null,
+  payer_id           uuid not null references public.profiles(id),
+  lesson_id          uuid references public.lessons(id) on delete set null,
+  amount_minor       bigint not null check (amount_minor > 0),
+  currency           text not null check (currency ~ '^[A-Z]{3}$'),
+  credit_used_minor  bigint not null default 0 check (credit_used_minor >= 0),
+  charge_minor       bigint not null check (charge_minor >= 0),
+  status             text not null default 'initialized'
+                     check (status in ('initialized', 'success', 'failed', 'abandoned', 'refunded_part', 'refunded')),
+  provider_tx_id     text,
+  provider_fee_minor bigint not null default 0 check (provider_fee_minor >= 0),
+  channel            text,
+  paid_at            timestamptz,
+  -- What landed in credit instead of a lesson, when the slot was lost.
+  outcome            text check (outcome in ('booked', 'slot_lost_credited')),
+  raw                jsonb,
+  created_at         timestamptz not null default now(),
+  updated_at         timestamptz not null default now(),
+  check (charge_minor + credit_used_minor = amount_minor)
+);
+create index if not exists payments_payer on public.payments (payer_id, created_at desc);
+create index if not exists payments_open on public.payments (status, created_at) where status = 'initialized';
+
+drop trigger if exists payments_touch on public.payments;
+create trigger payments_touch before update on public.payments
+  for each row execute function public.touch_updated_at();
+
+-- -----------------------------------------------------------------------------
+-- The ledger
+-- -----------------------------------------------------------------------------
+create table if not exists private.ledger_accounts (
+  id        bigserial primary key,
+  kind      text not null check (kind in ('provider_clearing', 'provider_fees', 'escrow', 'coach_payable',
+                                          'student_credit', 'platform_revenue', 'vat_payable', 'refunds_in_flight')),
+  -- The coach, the student, or the lesson (escrow); null for Ocheso's own.
+  owner_id  uuid,
+  currency  text not null check (currency ~ '^[A-Z]{3}$'),
+  created_at timestamptz not null default now(),
+  unique nulls not distinct (kind, owner_id, currency)
+);
+
+create table if not exists private.ledger_entries (
+  id           bigserial primary key,
+  txn_id       uuid not null,
+  account_id   bigint not null references private.ledger_accounts(id),
+  amount_minor bigint not null check (amount_minor <> 0),
+  currency     text not null,
+  memo         text not null,
+  lesson_id    uuid,
+  payment_id   uuid,
+  created_at   timestamptz not null default now()
+);
+create index if not exists ledger_entries_txn on private.ledger_entries (txn_id);
+create index if not exists ledger_entries_account on private.ledger_entries (account_id);
+
+revoke all on private.ledger_accounts, private.ledger_entries from public, anon, authenticated;
+revoke all on sequence private.ledger_accounts_id_seq, private.ledger_entries_id_seq from public, anon, authenticated;
+
+-- Each transaction sums to zero per currency, checked at commit.
+create or replace function private.ledger_balanced()
+returns trigger language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if exists (select 1 from private.ledger_entries where txn_id = new.txn_id
+              group by currency having sum(amount_minor) <> 0) then
+    raise exception 'ledger transaction % does not balance', new.txn_id using errcode = 'check_violation';
+  end if;
+  return null;
+end $$;
+revoke all on function private.ledger_balanced() from public, anon, authenticated;
+drop trigger if exists ledger_balanced on private.ledger_entries;
+create constraint trigger ledger_balanced after insert on private.ledger_entries
+  deferrable initially deferred for each row execute function private.ledger_balanced();
+
+-- Nothing is ever changed or removed: corrections are new transactions.
+create or replace function private.ledger_frozen()
+returns trigger language plpgsql as $$
+begin
+  raise exception 'the ledger is append-only' using errcode = 'insufficient_privilege';
+end $$;
+revoke all on function private.ledger_frozen() from public, anon, authenticated;
+drop trigger if exists ledger_frozen on private.ledger_entries;
+create trigger ledger_frozen before update or delete on private.ledger_entries
+  for each row execute function private.ledger_frozen();
+
+-- An account, created the first time it is used.
+create or replace function private.ac_acct(p_kind text, p_owner uuid, p_currency text)
+returns bigint language plpgsql security definer set search_path = public, extensions as $$
+declare
+  found_id bigint;
+begin
+  insert into private.ledger_accounts (kind, owner_id, currency) values (p_kind, p_owner, p_currency)
+  on conflict (kind, owner_id, currency) do nothing;
+  select id into found_id from private.ledger_accounts
+   where kind = p_kind and owner_id is not distinct from p_owner and currency = p_currency;
+  return found_id;
+end $$;
+
+-- Post one transaction: legs [{kind, owner, amount}] in one currency, summing
+-- to zero (checked here and again at commit). Zero legs are dropped.
+create or replace function private.ac_post(p_currency text, p_memo text, p_legs jsonb,
+                                           p_lesson uuid default null, p_payment uuid default null)
+returns uuid language plpgsql security definer set search_path = public, extensions as $$
+declare
+  txn uuid := gen_random_uuid();
+  leg jsonb;
+  total bigint := 0;
+begin
+  for leg in select * from jsonb_array_elements(p_legs) loop
+    total := total + (leg ->> 'amount')::bigint;
+  end loop;
+  if total <> 0 then
+    raise exception 'ledger transaction "%" does not balance (%)', p_memo, total using errcode = 'check_violation';
+  end if;
+  insert into private.ledger_entries (txn_id, account_id, amount_minor, currency, memo, lesson_id, payment_id)
+  select txn, private.ac_acct(l ->> 'kind', (l ->> 'owner')::uuid, p_currency), (l ->> 'amount')::bigint,
+         p_currency, p_memo, p_lesson, p_payment
+    from jsonb_array_elements(p_legs) l
+   where (l ->> 'amount')::bigint <> 0;
+  return txn;
+end $$;
+
+-- An account's balance as the books hold it (debits positive). Liabilities
+-- are negative: what a coach is owed is -balance('coach_payable', coach).
+create or replace function private.ac_balance(p_kind text, p_owner uuid, p_currency text)
+returns bigint language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(sum(e.amount_minor), 0)::bigint
+    from private.ledger_entries e
+    join private.ledger_accounts a on a.id = e.account_id
+   where a.kind = p_kind and a.owner_id is not distinct from p_owner and a.currency = p_currency
+$$;
+
+-- -----------------------------------------------------------------------------
+-- Prices and commission (core/academy/ledger.py holds the same arithmetic)
+-- -----------------------------------------------------------------------------
+-- A lesson's price from the hourly price, rounded to the minor unit.
+create or replace function private.ac_lesson_price(p_hourly bigint, p_minutes int)
+returns bigint language sql immutable as $$ select round(p_hourly * p_minutes / 60.0)::bigint $$;
+
+-- The commission on a lesson, from the coach's hours taught before it (spec
+-- §3.7): the country's tiers, or the invited rate when the coach brought the
+-- student in.
+create or replace function private.ac_commission_bps(p_lesson uuid)
+returns int language sql stable security definer set search_path = public, extensions as $$
+  select case
+           when m.invited_by = l.coach_id then coalesce((ac.services -> 'commission' ->> 'invited_bps')::int, 1000)
+           else coalesce((select (t ->> 1)::int
+                            from jsonb_array_elements(coalesce(ac.services -> 'commission' -> 'tiers',
+                                                               '[[0, 2500], [20, 2000], [100, 1500]]'::jsonb)) t
+                           where (t ->> 0)::numeric <= c.hours_taught
+                           order by (t ->> 0)::numeric desc limit 1), 2500)
+         end
+    from lessons l
+    join coaches c on c.profile_id = l.coach_id
+    join academy_members m on m.profile_id = l.student_id
+    left join academy_countries ac on ac.code = l.country
+   where l.id = p_lesson
+$$;
+
+-- -----------------------------------------------------------------------------
+-- Money moves (each one transaction)
+-- -----------------------------------------------------------------------------
+-- What escrow holds for a lesson (positive: money waiting).
+create or replace function private.ac_escrow(p_lesson uuid, p_currency text)
+returns bigint language sql stable security definer set search_path = public, extensions as $$
+  select -private.ac_balance('escrow', p_lesson, p_currency)
+$$;
+
+-- Escrow to the coach, less commission (and VAT inside the commission).
+-- p_taught: the lesson happened, so its hours count toward the coach's tier.
+create or replace function private.ac_release(p_lesson uuid, p_status public.academy_lesson_status,
+                                              p_taught boolean, p_memo text)
+returns void language plpgsql security definer set search_path = public, extensions as $$
+declare
+  l     public.lessons;
+  held  bigint;
+  bps   int;
+  comm  bigint;
+  vat   bigint;
+  vbps  int;
+begin
+  select * into l from lessons where id = p_lesson for update;
+  held := private.ac_escrow(l.id, l.currency);
+  bps := private.ac_commission_bps(l.id);
+  select coalesce(vat_bps, 0) into vbps from academy_countries where code = l.country;
+  comm := round(held * bps / 10000.0)::bigint;
+  vat := round(comm * coalesce(vbps, 0) / (10000.0 + coalesce(vbps, 0)))::bigint;
+  if held > 0 then
+    perform private.ac_post(l.currency, p_memo, jsonb_build_array(
+      jsonb_build_object('kind', 'escrow', 'owner', l.id, 'amount', held),
+      jsonb_build_object('kind', 'coach_payable', 'owner', l.coach_id, 'amount', -(held - comm)),
+      jsonb_build_object('kind', 'platform_revenue', 'owner', null, 'amount', -(comm - vat)),
+      jsonb_build_object('kind', 'vat_payable', 'owner', null, 'amount', -vat)), l.id);
+  end if;
+  update lessons set status = p_status, commission_bps = bps, settled_at = now(),
+                     released_at = case when p_status = 'released' then now() else released_at end
+   where id = l.id;
+  if p_taught then
+    update coaches set hours_taught = hours_taught + l.minutes / 60.0 where profile_id = l.coach_id;
+  end if;
+end $$;
+
+-- Escrow (all of it, or p_amount) to the student's credit.
+create or replace function private.ac_refund_credit(p_lesson uuid, p_status public.academy_lesson_status,
+                                                    p_memo text, p_amount bigint default null)
+returns bigint language plpgsql security definer set search_path = public, extensions as $$
+declare
+  l    public.lessons;
+  amt  bigint;
+begin
+  select * into l from lessons where id = p_lesson for update;
+  amt := least(coalesce(p_amount, private.ac_escrow(l.id, l.currency)), private.ac_escrow(l.id, l.currency));
+  if amt > 0 then
+    perform private.ac_post(l.currency, p_memo, jsonb_build_array(
+      jsonb_build_object('kind', 'escrow', 'owner', l.id, 'amount', amt),
+      jsonb_build_object('kind', 'student_credit', 'owner', l.student_id, 'amount', -amt)), l.id);
+  end if;
+  if p_status is not null then
+    update lessons set status = p_status, settled_at = now() where id = l.id;
+  end if;
+  return amt;
+end $$;
+
+-- A coach who cancels 3 lessons in 30 days is paused (spec §3.6).
+create or replace function private.ac_cancellation_check(p_coach uuid)
+returns void language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if (select count(*) from lessons where coach_id = p_coach and status = 'cancelled_coach'
+        and cancelled_at > now() - interval '30 days') >= 3 then
+    update coaches set status = 'paused', paused_by = 'staff', reviewed_at = now(),
+                       review_note = 'Paused automatically after 3 cancellations in 30 days. Contact support.'
+     where profile_id = p_coach and status = 'listed';
+  end if;
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- Open time now leaves out live lessons (replaces the week 3 version)
+-- -----------------------------------------------------------------------------
+create or replace function private.ac_open_windows(p_coach uuid, p_from timestamptz, p_to timestamptz)
+returns setof tstzrange language sql stable security definer set search_path = public, extensions as $$
+  with c as (
+    select m.timezone as tz from academy_members m where m.profile_id = p_coach
+  ), days as (
+    select d::date as d, c.tz
+      from c, generate_series(((p_from at time zone c.tz)::date - 1)::timestamp,
+                              ((p_to at time zone c.tz)::date + 1)::timestamp, interval '1 day') d
+  ), avail as (
+    select tstzrange((days.d + make_interval(mins => a.start_min)) at time zone days.tz,
+                     (days.d + make_interval(mins => a.end_min)) at time zone days.tz) as r
+      from days
+      join coach_availability a on a.coach_id = p_coach and a.weekday = extract(dow from days.d)
+  ), open as (
+    select (coalesce((select range_agg(r) from avail), '{}'::tstzmultirange)
+            - coalesce((select range_agg(during) from coach_time_off where coach_id = p_coach), '{}'::tstzmultirange)
+            - coalesce((select range_agg(during) from lessons where coach_id = p_coach
+                         and status in ('held', 'booked', 'completed', 'disputed')
+                         and not (status = 'held' and hold_until < now())), '{}'::tstzmultirange))
+           * tstzmultirange(tstzrange(p_from, p_to)) as m
+  )
+  select unnest(m) from open
+$$;
+
+-- Reliability from real lessons now (replaces the week 3 placeholder): 1 less
+-- the coach's cancellations and no-shows over the last 60 days.
+create or replace function private.ac_coach_stats(p_coach uuid)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  with recent as (
+    select status from lessons
+     where coach_id = p_coach and lower(during) > now() - interval '60 days' and lower(during) < now()
+       and status not in ('held', 'cancelled_student')
+  )
+  select jsonb_build_object(
+    'median_gain', null, 'gain_students', 0, 'reviews_avg', null, 'reviews_n', 0,
+    'reliability', case when (select count(*) from recent) = 0 then 1.0
+                        else round(1 - (select count(*) from recent where status in ('cancelled_coach', 'no_show_coach'))::numeric
+                                       / (select count(*) from recent), 3) end,
+    'lessons', (select count(*) from lessons where coach_id = p_coach and status = 'released'))
+$$;
+
+-- -----------------------------------------------------------------------------
+-- Booking: what the student calls
+-- -----------------------------------------------------------------------------
+
+-- Hold a slot for 15 minutes while the student pays (spec §3.6). Each refusal
+-- has its own code.
+create or replace function public.academy_hold_lesson(p_coach uuid, p_starts_at timestamptz, p_minutes int,
+                                                      p_kind text default 'regular')
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me    uuid := auth.uid();
+  c     public.coaches;
+  cty   text;
+  pays  boolean;
+  hourly bigint;
+  span  tstzrange;
+  l     public.lessons;
+begin
+  if not exists (select 1 from academy_members where profile_id = me) then
+    perform private.ac_fail(404, 'not_joined', 'Join Ocheso Academy first.');
+  end if;
+  if p_coach = me then
+    perform private.ac_fail(409, 'own_lesson', 'You can''t book a lesson with yourself.');
+  end if;
+  select * into c from coaches where profile_id = p_coach;
+  if c.profile_id is null or c.status <> 'listed' then
+    perform private.ac_fail(409, 'not_listed', 'That coach isn''t taking bookings right now.');
+  end if;
+  select m.country, coalesce(ac.payments_on, false) into cty, pays
+    from academy_members m left join academy_countries ac on ac.code = m.country where m.profile_id = p_coach;
+  if not pays then
+    perform private.ac_fail(409, 'payments_off_in_country', 'Payments aren''t open in this coach''s country yet.');
+  end if;
+  if p_kind not in ('trial', 'regular') then
+    perform private.ac_fail(400, 'invalid_kind', 'A lesson is a trial or a regular lesson.');
+  end if;
+  if p_minutes is null or not p_minutes = any (c.lesson_minutes) then
+    perform private.ac_fail(400, 'invalid_length', 'This coach doesn''t teach lessons of that length.');
+  end if;
+  if p_starts_at is null or p_starts_at < now() + interval '12 hours' then
+    perform private.ac_fail(409, 'too_soon', 'Book at least 12 hours ahead.');
+  end if;
+  if p_starts_at > now() + interval '60 days' then
+    perform private.ac_fail(409, 'slot_unavailable', 'Book within the next two months.');
+  end if;
+  if p_kind = 'trial' then
+    if c.trial_price_minor is null then
+      perform private.ac_fail(409, 'no_trial', 'This coach doesn''t offer a trial lesson.');
+    end if;
+    if exists (select 1 from lessons where coach_id = p_coach and student_id = me and kind = 'trial'
+                 and status not in ('cancelled_coach', 'refunded')
+                 and not (status = 'held' and hold_until < now())) then
+      perform private.ac_fail(409, 'trial_used', 'You''ve already had a trial with this coach.');
+    end if;
+  end if;
+  perform private.throttle('ac-hold:' || me::text, 10, 3600);
+
+  span := tstzrange(p_starts_at, p_starts_at + make_interval(mins => p_minutes));
+  -- A lapsed hold (anyone's) on this time doesn't stand in the way. If it is
+  -- paid after all, the settler finds no lesson and the money becomes credit.
+  delete from lessons where coach_id = p_coach and status = 'held' and hold_until < now() and during && span;
+  if not exists (select 1 from private.ac_open_windows(p_coach, lower(span), upper(span)) w where w @> span) then
+    perform private.ac_fail(409, 'slot_unavailable', 'That time isn''t free any more. Choose another.');
+  end if;
+
+  hourly := case when p_kind = 'trial' then c.trial_price_minor else c.price_minor end;
+  begin
+    insert into lessons (coach_id, student_id, kind, during, minutes, price_minor, currency, country, status, hold_until)
+    values (p_coach, me, p_kind, span, p_minutes, private.ac_lesson_price(hourly, p_minutes), c.currency, cty, 'held',
+            now() + interval '15 minutes')
+    returning * into l;
+  exception when exclusion_violation then
+    perform private.ac_fail(409, 'slot_unavailable', 'Someone has just taken that time. Choose another.');
+  end;
+  return to_jsonb(l) - 'coach_notes';
+end $$;
+
+-- Start paying for a held lesson by Paystack: a payment row with its own
+-- reference. Each call is a new attempt; an older attempt still settles if
+-- it was in fact paid (then the second payment becomes credit).
+create or replace function public.academy_payment_start(p_lesson uuid)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me  uuid := auth.uid();
+  l   public.lessons;
+  p   public.payments;
+  em  text;
+begin
+  select * into l from lessons where id = p_lesson and student_id = me for update;
+  if l.id is null then
+    perform private.ac_fail(404, 'not_found', 'No such lesson.');
+  end if;
+  if l.status <> 'held' then
+    perform private.ac_fail(409, 'already_settled', 'This lesson is already paid for.');
+  end if;
+  if l.hold_until < now() then
+    perform private.ac_fail(409, 'hold_expired', 'The 15 minutes to pay ran out. Choose the time again.');
+  end if;
+  if not coalesce((select payments_on from academy_countries where code = l.country), false) then
+    perform private.ac_fail(409, 'payments_off_in_country', 'Payments aren''t open in this coach''s country yet.');
+  end if;
+  insert into payments (reference, provider, country, payer_id, lesson_id, amount_minor, currency, charge_minor)
+  values ('OCH-' || upper(encode(extensions.gen_random_bytes(8), 'hex')), 'paystack', l.country, me, l.id,
+          l.price_minor, l.currency, l.price_minor)
+  returning * into p;
+  update lessons set payment_id = p.id where id = l.id;
+  select email into em from auth.users where id = me;
+  return jsonb_build_object('reference', p.reference, 'charge_minor', p.charge_minor, 'currency', p.currency,
+                            'lesson_id', l.id, 'payer_id', me, 'email', em);
+end $$;
+
+-- Pay for a held lesson entirely from credit: no card, no Paystack.
+create or replace function public.academy_pay_by_credit(p_lesson uuid)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me  uuid := auth.uid();
+  l   public.lessons;
+  p   public.payments;
+begin
+  select * into l from lessons where id = p_lesson and student_id = me for update;
+  if l.id is null then
+    perform private.ac_fail(404, 'not_found', 'No such lesson.');
+  end if;
+  if l.status <> 'held' then
+    perform private.ac_fail(409, 'already_settled', 'This lesson is already paid for.');
+  end if;
+  if l.hold_until < now() then
+    perform private.ac_fail(409, 'hold_expired', 'The 15 minutes to pay ran out. Choose the time again.');
+  end if;
+  -- Locks the student's credit account row so two bookings can't spend it twice.
+  perform 1 from private.ledger_accounts
+   where id = private.ac_acct('student_credit', me, l.currency) for update;
+  if -private.ac_balance('student_credit', me, l.currency) < l.price_minor then
+    perform private.ac_fail(409, 'not_enough_credit', 'Your credit doesn''t cover this lesson.');
+  end if;
+  insert into payments (reference, provider, country, payer_id, lesson_id, amount_minor, currency, credit_used_minor,
+                        charge_minor, status, paid_at, outcome)
+  values ('OCH-' || upper(encode(extensions.gen_random_bytes(8), 'hex')), 'credit', l.country, me, l.id,
+          l.price_minor, l.currency, l.price_minor, 0, 'success', now(), 'booked')
+  returning * into p;
+  perform private.ac_post(l.currency, 'lesson paid by credit', jsonb_build_array(
+    jsonb_build_object('kind', 'student_credit', 'owner', me, 'amount', l.price_minor),
+    jsonb_build_object('kind', 'escrow', 'owner', l.id, 'amount', -l.price_minor)), l.id, p.id);
+  update lessons set status = 'booked', payment_id = p.id, hold_until = null where id = l.id;
+  return jsonb_build_object('reference', p.reference, 'status', 'booked', 'lesson_id', l.id);
+end $$;
+
+-- A payment as its payer sees it (the return page polls this).
+create or replace function public.academy_payment(p_reference text)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select jsonb_build_object(
+    'reference', p.reference, 'status', p.status, 'outcome', p.outcome, 'provider', p.provider,
+    'amount_minor', p.amount_minor, 'charge_minor', p.charge_minor, 'currency', p.currency,
+    'created_at', p.created_at, 'paid_at', p.paid_at,
+    'lesson', (select jsonb_build_object('id', l.id, 'status', l.status, 'starts_at', lower(l.during),
+                                         'minutes', l.minutes, 'kind', l.kind,
+                                         'coach', (select username from profiles where id = l.coach_id))
+                 from lessons l where l.id = p.lesson_id))
+    from payments p
+   where p.reference = p_reference and p.payer_id = auth.uid()
+$$;
+
+-- -----------------------------------------------------------------------------
+-- The settler: the API's signed ac-settle, after Paystack verified it.
+--   {reference, verified: {amount, currency, id, fees, channel, paid_at}}
+-- -----------------------------------------------------------------------------
+create or replace function private.ac_settle_payment(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  v    jsonb := body -> 'verified';
+  p    public.payments;
+  l    public.lessons;
+  fee  bigint := greatest(coalesce((v ->> 'fees')::bigint, 0), 0);
+  booked boolean := false;
+begin
+  select * into p from payments where reference = body ->> 'reference' for update;
+  if p.id is null or p.provider <> 'paystack' then
+    perform private.ac_fail(404, 'not_found', 'No such payment.');
+  end if;
+  if p.status = 'success' then
+    return jsonb_build_object('status', 'already_settled', 'reference', p.reference, 'outcome', p.outcome);
+  end if;
+  if p.status not in ('initialized', 'abandoned', 'failed') then
+    perform private.ac_fail(409, 'already_settled', 'That payment was already closed.');
+  end if;
+  if (v ->> 'amount')::bigint is distinct from p.charge_minor or (v ->> 'currency') is distinct from p.currency then
+    perform private.ac_fail(409, 'amount_mismatch', 'The amount paid doesn''t match the lesson.');
+  end if;
+
+  -- The money arrived: clearing and fees against the lesson's escrow (or the
+  -- student's credit if there is no lesson to hold it for any more).
+  select * into l from lessons where id = p.lesson_id for update;
+  booked := l.id is not null and l.status = 'held' and l.payment_id = p.id;
+  if not booked and l.id is not null and l.status = 'held' then
+    -- A newer attempt is the lesson's payment, but this one paid first: it books.
+    booked := true;
+  end if;
+
+  update payments
+     set status = 'success', provider_tx_id = v ->> 'id', provider_fee_minor = fee, channel = v ->> 'channel',
+         paid_at = coalesce((v ->> 'paid_at')::timestamptz, now()), raw = v,
+         outcome = case when booked then 'booked' else 'slot_lost_credited' end
+   where id = p.id;
+
+  if booked then
+    perform private.ac_post(p.currency, 'lesson paid', jsonb_build_array(
+      jsonb_build_object('kind', 'provider_clearing', 'owner', null, 'amount', p.charge_minor - fee),
+      jsonb_build_object('kind', 'provider_fees', 'owner', null, 'amount', fee),
+      jsonb_build_object('kind', 'escrow', 'owner', l.id, 'amount', -p.charge_minor)), l.id, p.id);
+    update lessons set status = 'booked', payment_id = p.id, hold_until = null where id = l.id;
+    return jsonb_build_object('status', 'settled', 'reference', p.reference, 'outcome', 'booked', 'lesson', l.id);
+  end if;
+
+  perform private.ac_post(p.currency, 'payment after the slot was lost: to credit', jsonb_build_array(
+    jsonb_build_object('kind', 'provider_clearing', 'owner', null, 'amount', p.charge_minor - fee),
+    jsonb_build_object('kind', 'provider_fees', 'owner', null, 'amount', fee),
+    jsonb_build_object('kind', 'student_credit', 'owner', p.payer_id, 'amount', -p.charge_minor)), p.lesson_id, p.id);
+  return jsonb_build_object('status', 'settled', 'reference', p.reference, 'outcome', 'slot_lost_credited');
+end $$;
+
+-- A Paystack verify that says the charge failed or was abandoned.
+--   {reference, status: failed|abandoned}
+create or replace function private.ac_payment_failed(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+begin
+  update payments set status = body ->> 'status'
+   where reference = body ->> 'reference' and status = 'initialized' and body ->> 'status' in ('failed', 'abandoned');
+  return jsonb_build_object('updated', found);
+end $$;
+
+-- Webhook deliveries already handled: Paystack retries with the same body.
+create table if not exists private.academy_webhook_seen (
+  event  text not null,
+  key    text not null,
+  at     timestamptz not null default now(),
+  primary key (event, key)
+);
+revoke all on private.academy_webhook_seen from public, anon, authenticated;
+
+-- {event, key, peek}: with peek, only asks; without, records it as handled.
+create or replace function private.ac_webhook_seen(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if coalesce((body ->> 'peek')::boolean, false) then
+    return jsonb_build_object('seen', exists (select 1 from private.academy_webhook_seen
+                                               where event = body ->> 'event' and key = body ->> 'key'));
+  end if;
+  insert into private.academy_webhook_seen (event, key) values (body ->> 'event', body ->> 'key')
+  on conflict do nothing;
+  return jsonb_build_object('first', found);
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- After booking: cancel, no-shows, disputes
+-- -----------------------------------------------------------------------------
+
+-- Cancel. The student, 24 hours or more ahead: back to credit. Later: the
+-- coach is paid as for a no-show. The coach, any time: back to the
+-- student's credit, and three of those in 30 days pause the listing. A held
+-- (unpaid) lesson is simply let go.
+create or replace function public.academy_cancel_lesson(p_lesson uuid)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me  uuid := auth.uid();
+  l   public.lessons;
+begin
+  select * into l from lessons where id = p_lesson and (student_id = me or coach_id = me) for update;
+  if l.id is null then
+    perform private.ac_fail(404, 'not_found', 'No such lesson.');
+  end if;
+  if l.status = 'held' and l.student_id = me then
+    delete from lessons where id = l.id;
+    return jsonb_build_object('id', l.id, 'status', 'let_go');
+  end if;
+  if l.status <> 'booked' or lower(l.during) <= now() then
+    perform private.ac_fail(409, 'cancel_window_closed', 'Only a lesson that hasn''t started can be cancelled.');
+  end if;
+  update lessons set cancelled_at = now(), cancelled_by = me where id = l.id;
+  if me = l.coach_id then
+    perform private.ac_refund_credit(l.id, 'cancelled_coach', 'cancelled by the coach: to the student''s credit');
+    perform private.ac_cancellation_check(l.coach_id);
+    return jsonb_build_object('id', l.id, 'status', 'cancelled_coach', 'refund', 'credit');
+  end if;
+  if lower(l.during) >= now() + interval '24 hours' then
+    perform private.ac_refund_credit(l.id, 'cancelled_student', 'cancelled by the student in time: to credit');
+    return jsonb_build_object('id', l.id, 'status', 'cancelled_student', 'refund', 'credit');
+  end if;
+  perform private.ac_release(l.id, 'cancelled_student', false, 'late cancellation: the coach is paid');
+  return jsonb_build_object('id', l.id, 'status', 'cancelled_student', 'refund', 'none');
+end $$;
+
+-- Report that the other side didn't come: from the lesson's end to two hours
+-- after. The money moves 24 hours after the lesson unless the other side
+-- disputes it first.
+create or replace function public.academy_report_no_show(p_lesson uuid)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me  uuid := auth.uid();
+  l   public.lessons;
+  nxt public.academy_lesson_status;
+begin
+  select * into l from lessons where id = p_lesson and (student_id = me or coach_id = me) for update;
+  if l.id is null then
+    perform private.ac_fail(404, 'not_found', 'No such lesson.');
+  end if;
+  if l.status not in ('booked', 'completed') or now() < upper(l.during) or now() > upper(l.during) + interval '2 hours' then
+    perform private.ac_fail(409, 'report_window_closed', 'A no-show is reported in the two hours after the lesson.');
+  end if;
+  nxt := case when me = l.student_id then 'no_show_coach' else 'no_show_student' end;
+  update lessons set status = nxt where id = l.id;
+  return jsonb_build_object('id', l.id, 'status', nxt);
+end $$;
+
+-- Dispute, within 24 hours of the lesson's end: the student a completed
+-- lesson or a no-show the coach reported; the coach a no-show the student
+-- reported. Support decides.
+create or replace function public.academy_dispute_lesson(p_lesson uuid, p_reason text)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me  uuid := auth.uid();
+  l   public.lessons;
+begin
+  select * into l from lessons where id = p_lesson and (student_id = me or coach_id = me) for update;
+  if l.id is null then
+    perform private.ac_fail(404, 'not_found', 'No such lesson.');
+  end if;
+  if coalesce(btrim(p_reason), '') = '' or char_length(p_reason) > 1000 then
+    perform private.ac_fail(400, 'reason_required', 'Say what happened, in up to 1,000 characters.');
+  end if;
+  if now() > upper(l.during) + interval '24 hours' or l.settled_at is not null
+     or not ((me = l.student_id and l.status in ('completed', 'no_show_student'))
+             or (me = l.coach_id and l.status = 'no_show_coach')) then
+    perform private.ac_fail(409, 'dispute_window_closed', 'This lesson can''t be disputed now.');
+  end if;
+  update lessons set status = 'disputed', dispute_reason = btrim(p_reason), disputed_by = me where id = l.id;
+  return jsonb_build_object('id', l.id, 'status', 'disputed');
+end $$;
+
+-- Coach's own notes and the video link on a lesson.
+create or replace function public.academy_lesson_update(p_lesson uuid, p jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me uuid := auth.uid();
+  l  public.lessons;
+begin
+  select * into l from lessons where id = p_lesson and coach_id = me for update;
+  if l.id is null then
+    perform private.ac_fail(404, 'not_found', 'No such lesson.');
+  end if;
+  if p ? 'video_link' and nullif(p ->> 'video_link', '') is not null and (p ->> 'video_link') !~ '^https://\S{4,250}$' then
+    perform private.ac_fail(400, 'invalid_link', 'A video link starts with https://');
+  end if;
+  update lessons
+     set video_link = case when p ? 'video_link' then nullif(p ->> 'video_link', '') else video_link end,
+         coach_notes = case when p ? 'coach_notes' then left(nullif(p ->> 'coach_notes', ''), 4000) else coach_notes end
+   where id = l.id;
+  return jsonb_build_object('id', l.id, 'ok', true);
+end $$;
+
+-- My lessons, as student and as coach, with what I can do to each.
+create or replace function public.academy_lessons()
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(jsonb_agg(x order by x ->> 'starts_at' desc), '[]'::jsonb) from (
+    select jsonb_build_object(
+      'id', l.id, 'role', case when l.coach_id = auth.uid() then 'coach' else 'student' end,
+      'with', (select jsonb_build_object('id', p.id, 'username', p.username, 'display_name', p.display_name,
+                                         'avatar_url', p.avatar_url)
+                 from profiles p where p.id = case when l.coach_id = auth.uid() then l.student_id else l.coach_id end),
+      'kind', l.kind, 'starts_at', lower(l.during), 'ends_at', upper(l.during), 'minutes', l.minutes,
+      'price_minor', l.price_minor, 'currency', l.currency, 'status', l.status, 'hold_until', l.hold_until,
+      -- The link shows from 15 minutes before the lesson (spec §3.6).
+      'video_link', case when now() >= lower(l.during) - interval '15 minutes' and l.status = 'booked' then l.video_link end,
+      'has_video_link', l.video_link is not null,
+      'coach_notes', case when l.coach_id = auth.uid() then l.coach_notes end,
+      'dispute_reason', l.dispute_reason, 'dispute_outcome', l.dispute_outcome,
+      'can_cancel', l.status = 'booked' and lower(l.during) > now(),
+      'cancel_refunds', l.coach_id = auth.uid() or lower(l.during) >= now() + interval '24 hours',
+      'can_report', l.status in ('booked', 'completed') and now() between upper(l.during)
+                    and upper(l.during) + interval '2 hours',
+      'can_dispute', l.settled_at is null and now() <= upper(l.during) + interval '24 hours'
+                     and ((l.student_id = auth.uid() and l.status in ('completed', 'no_show_student'))
+                          or (l.coach_id = auth.uid() and l.status = 'no_show_coach'))) as x
+      from lessons l
+     where (l.student_id = auth.uid() or l.coach_id = auth.uid())
+       and not (l.status = 'held' and l.hold_until < now())
+  ) s
+$$;
+
+-- What the ledger owes me: credit to spend on lessons, and (as a coach)
+-- earnings waiting for the weekly payout.
+create or replace function public.academy_balances()
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(jsonb_agg(jsonb_build_object('kind', a.kind, 'currency', a.currency,
+                                               'amount_minor', -coalesce((select sum(e.amount_minor)
+                                                                             from private.ledger_entries e
+                                                                            where e.account_id = a.id), 0))
+                            order by a.kind, a.currency), '[]'::jsonb)
+    from private.ledger_accounts a
+   where a.owner_id = auth.uid() and a.kind in ('student_credit', 'coach_payable')
+$$;
+
+-- -----------------------------------------------------------------------------
+-- Support: disputes
+-- -----------------------------------------------------------------------------
+create or replace function public.academy_lesson_queue(p_status text default 'disputed')
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not exists (select 1 from academy_staff where user_id = auth.uid() and role in ('support', 'admin')) then
+    perform private.ac_fail(403, 'staff_only', 'Only academy support can see this.');
+  end if;
+  return coalesce((select jsonb_agg(jsonb_build_object(
+      'id', l.id, 'status', l.status, 'kind', l.kind, 'starts_at', lower(l.during), 'minutes', l.minutes,
+      'price_minor', l.price_minor, 'currency', l.currency, 'escrow_minor', private.ac_escrow(l.id, l.currency),
+      'dispute_reason', l.dispute_reason, 'disputed_by', l.disputed_by,
+      'coach', (select jsonb_build_object('id', p.id, 'username', p.username, 'display_name', p.display_name)
+                  from profiles p where p.id = l.coach_id),
+      'student', (select jsonb_build_object('id', p.id, 'username', p.username, 'display_name', p.display_name)
+                    from profiles p where p.id = l.student_id),
+      'coach_cancellations_30d', (select count(*) from lessons x where x.coach_id = l.coach_id
+                                    and x.status = 'cancelled_coach' and x.cancelled_at > now() - interval '30 days'))
+      order by lower(l.during))
+    from lessons l
+   where l.status::text = p_status and private.academy_is('support', l.country)), '[]'::jsonb);
+end $$;
+
+-- Decide a dispute: release to the coach, refund the student's credit, or
+-- split (p_student_bps of the escrow to the student, the rest released).
+create or replace function public.academy_decide_dispute(p_lesson uuid, p_outcome text, p_student_bps int default null,
+                                                         p_note text default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  l    public.lessons;
+  part bigint;
+begin
+  select * into l from lessons where id = p_lesson for update;
+  if l.id is null then
+    perform private.ac_fail(404, 'not_found', 'No such lesson.');
+  end if;
+  if not private.academy_is('support', l.country) then
+    perform private.ac_fail(403, 'staff_only', 'Only academy support for this country can decide this.');
+  end if;
+  if auth.uid() in (l.coach_id, l.student_id) then
+    perform private.ac_fail(403, 'own_claim', 'Someone else has to decide your own lesson.');
+  end if;
+  if l.status <> 'disputed' then
+    perform private.ac_fail(409, 'not_disputed', 'That lesson isn''t in dispute.');
+  end if;
+  if p_outcome = 'release' then
+    perform private.ac_release(l.id, 'released', true, 'dispute decided: released to the coach');
+  elsif p_outcome = 'refund' then
+    perform private.ac_refund_credit(l.id, 'refunded', 'dispute decided: refunded to credit');
+  elsif p_outcome = 'split' then
+    if p_student_bps is null or p_student_bps not between 1 and 9999 then
+      perform private.ac_fail(400, 'invalid_split', 'Give the student''s share between 0.01% and 99.99%.');
+    end if;
+    part := round(private.ac_escrow(l.id, l.currency) * p_student_bps / 10000.0)::bigint;
+    perform private.ac_refund_credit(l.id, null, 'dispute decided: the student''s part to credit', part);
+    perform private.ac_release(l.id, 'released', true, 'dispute decided: the rest released to the coach');
+  else
+    perform private.ac_fail(400, 'invalid_outcome', 'Release, refund or split.');
+  end if;
+  update lessons set dispute_decided_by = auth.uid(),
+                     dispute_outcome = p_outcome || case when p_outcome = 'split' then ':' || p_student_bps else '' end
+   where id = l.id;
+  perform private.ac_audit('lesson.dispute', 'lesson', l.id::text, jsonb_build_object('status', l.status),
+                           jsonb_build_object('outcome', p_outcome, 'student_bps', p_student_bps, 'note', p_note));
+  return (select to_jsonb(x) - 'coach_notes' from lessons x where x.id = l.id);
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- The tick's steps (signed ac-tick-* kinds; the schedule arrives in week 5)
+-- -----------------------------------------------------------------------------
+-- Let go of holds nobody paid for in time. Returns the open payment
+-- references on them, so the API can verify each one last time first.
+create or replace function private.ac_tick_holds(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  refs jsonb;
+  n    int;
+begin
+  select coalesce(jsonb_agg(p.reference), '[]'::jsonb) into refs
+    from lessons l join payments p on p.lesson_id = l.id and p.status = 'initialized'
+   where l.status = 'held' and l.hold_until < now();
+  if coalesce((body ->> 'verified')::boolean, false) or refs = '[]'::jsonb then
+    delete from lessons where status = 'held' and hold_until < now();
+    get diagnostics n = row_count;
+    return jsonb_build_object('released_holds', n, 'verify_first', '[]'::jsonb);
+  end if;
+  return jsonb_build_object('released_holds', 0, 'verify_first', refs);
+end $$;
+
+-- booked -> completed, 15 minutes after the end.
+create or replace function private.ac_tick_complete(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  n int;
+begin
+  update lessons set status = 'completed'
+   where status = 'booked' and upper(during) + interval '15 minutes' <= now();
+  get diagnostics n = row_count;
+  return jsonb_build_object('completed', n);
+end $$;
+
+-- 24 hours after the end, if nobody disputed: completed lessons and student
+-- no-shows are paid to the coach; coach no-shows go back to the student.
+create or replace function private.ac_tick_release(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  l public.lessons;
+  released int := 0;
+  refunded int := 0;
+begin
+  for l in select * from lessons
+            where status in ('completed', 'no_show_student', 'no_show_coach') and settled_at is null
+              and upper(during) + interval '24 hours' <= now()
+            order by upper(during) limit 500 for update skip locked loop
+    if l.status = 'completed' then
+      perform private.ac_release(l.id, 'released', true, 'lesson released to the coach');
+      released := released + 1;
+    elsif l.status = 'no_show_student' then
+      perform private.ac_release(l.id, 'no_show_student', false, 'student no-show: the coach is paid');
+      released := released + 1;
+    else
+      perform private.ac_refund_credit(l.id, 'no_show_coach', 'coach no-show: to the student''s credit');
+      refunded := refunded + 1;
+    end if;
+  end loop;
+  return jsonb_build_object('released', released, 'refunded', refunded);
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- Who reads what
+-- -----------------------------------------------------------------------------
+alter table public.lessons  enable row level security;
+alter table public.payments enable row level security;
+
+drop policy if exists lessons_read on public.lessons;
+create policy lessons_read on public.lessons
+  for select to authenticated
+  using (student_id = auth.uid() or coach_id = auth.uid() or private.academy_is('support', country));
+drop policy if exists payments_read on public.payments;
+create policy payments_read on public.payments
+  for select to authenticated
+  using (payer_id = auth.uid() or private.academy_is('finance', country));
+
+revoke all on public.lessons, public.payments from public, anon, authenticated;
+grant select on public.lessons, public.payments to authenticated;
+
+revoke all on function private.ac_acct(text, uuid, text) from public, anon, authenticated;
+revoke all on function private.ac_post(text, text, jsonb, uuid, uuid) from public, anon, authenticated;
+revoke all on function private.ac_balance(text, uuid, text) from public, anon, authenticated;
+revoke all on function private.ac_lesson_price(bigint, int) from public, anon, authenticated;
+revoke all on function private.ac_commission_bps(uuid) from public, anon, authenticated;
+revoke all on function private.ac_escrow(uuid, text) from public, anon, authenticated;
+revoke all on function private.ac_release(uuid, public.academy_lesson_status, boolean, text) from public, anon, authenticated;
+revoke all on function private.ac_refund_credit(uuid, public.academy_lesson_status, text, bigint) from public, anon, authenticated;
+revoke all on function private.ac_cancellation_check(uuid) from public, anon, authenticated;
+revoke all on function private.ac_open_windows(uuid, timestamptz, timestamptz) from public, anon, authenticated;
+revoke all on function private.ac_coach_stats(uuid) from public, anon, authenticated;
+revoke all on function private.ac_settle_payment(jsonb) from public, anon, authenticated;
+revoke all on function private.ac_payment_failed(jsonb) from public, anon, authenticated;
+revoke all on function private.ac_webhook_seen(jsonb) from public, anon, authenticated;
+revoke all on function private.ac_tick_holds(jsonb) from public, anon, authenticated;
+revoke all on function private.ac_tick_complete(jsonb) from public, anon, authenticated;
+revoke all on function private.ac_tick_release(jsonb) from public, anon, authenticated;
+revoke all on function public.academy_hold_lesson(uuid, timestamptz, int, text) from public, anon;
+revoke all on function public.academy_payment_start(uuid) from public, anon;
+revoke all on function public.academy_pay_by_credit(uuid) from public, anon;
+revoke all on function public.academy_payment(text) from public, anon;
+revoke all on function public.academy_cancel_lesson(uuid) from public, anon;
+revoke all on function public.academy_report_no_show(uuid) from public, anon;
+revoke all on function public.academy_dispute_lesson(uuid, text) from public, anon;
+revoke all on function public.academy_lesson_update(uuid, jsonb) from public, anon;
+revoke all on function public.academy_lessons() from public, anon;
+revoke all on function public.academy_balances() from public, anon;
+revoke all on function public.academy_lesson_queue(text) from public, anon;
+revoke all on function public.academy_decide_dispute(uuid, text, int, text) from public, anon;
+
+grant execute on function public.academy_hold_lesson(uuid, timestamptz, int, text) to authenticated;
+grant execute on function public.academy_payment_start(uuid) to authenticated;
+grant execute on function public.academy_pay_by_credit(uuid) to authenticated;
+grant execute on function public.academy_payment(text) to authenticated;
+grant execute on function public.academy_cancel_lesson(uuid) to authenticated;
+grant execute on function public.academy_report_no_show(uuid) to authenticated;
+grant execute on function public.academy_dispute_lesson(uuid, text) to authenticated;
+grant execute on function public.academy_lesson_update(uuid, jsonb) to authenticated;
+grant execute on function public.academy_lessons() to authenticated;
+grant execute on function public.academy_balances() to authenticated;
+grant execute on function public.academy_lesson_queue(text) to authenticated;
+grant execute on function public.academy_decide_dispute(uuid, text, int, text) to authenticated;
+
+
+-- =============================================================================
 -- The dispatcher (spec §4.3)
 -- =============================================================================
 -- Requests the API signs for the academy: Paystack settlement, payouts, link
@@ -2168,7 +3106,9 @@ declare
   body jsonb := private.machine_request(p_payload, p_sig, p_payload::jsonb ->> 'kind');
   k    text := body ->> 'kind';
 begin
-  if k is null or not k = any (array['ac-ping', 'ac-link-verify', 'ac-link-refresh', 'ac-fide-upsert']) then
+  if k is null or not k = any (array['ac-ping', 'ac-link-verify', 'ac-link-refresh', 'ac-fide-upsert',
+                                     'ac-settle', 'ac-payment-failed', 'ac-webhook-seen',
+                                     'ac-tick-holds', 'ac-tick-complete', 'ac-tick-release']) then
     raise exception 'that request is for something else' using errcode = '28000';
   end if;
   case k
@@ -2180,6 +3120,18 @@ begin
       return private.ac_link_refresh(body);
     when 'ac-fide-upsert' then
       return private.ac_fide_upsert(body);
+    when 'ac-settle' then
+      return private.ac_settle_payment(body);
+    when 'ac-payment-failed' then
+      return private.ac_payment_failed(body);
+    when 'ac-webhook-seen' then
+      return private.ac_webhook_seen(body);
+    when 'ac-tick-holds' then
+      return private.ac_tick_holds(body);
+    when 'ac-tick-complete' then
+      return private.ac_tick_complete(body);
+    when 'ac-tick-release' then
+      return private.ac_tick_release(body);
   end case;
 end $$;
 
