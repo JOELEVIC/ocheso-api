@@ -74,3 +74,25 @@ def test_bad_input_never_reaches_the_database(monkeypatch, on, path, body):
 def test_the_desk_needs_a_session(monkeypatch, on):
     install(monkeypatch, {})
     assert client.get("/v1/academy/admin/ratings").status_code == 401
+
+
+def test_the_launch_check_adds_what_only_the_api_knows(monkeypatch, on):
+    from config import settings
+
+    monkeypatch.setattr(settings, "PAYSTACK_SECRET_KEY", "sk_test_x")
+    monkeypatch.setattr(settings, "PAYSTACK_ENV", "test")
+    log = install(monkeypatch, {"academy_launch_check": {"country": "NG", "items": [{"key": "tick", "ok": True}]}})
+    r = client.get("/v1/academy/admin/launch", headers=AUTH).json()
+    keys = [i["key"] for i in r["items"]]
+    assert keys == ["academy_enabled", "paystack_live", "mail", "tick"]
+    live = next(i for i in r["items"] if i["key"] == "paystack_live")
+    assert live["ok"] is False and "test" in live["detail"] and "sk_test" not in str(r)
+    assert rpcs(log) == [("academy_launch_check", {"p_country": "NG"})]
+
+
+def test_a_payment_carries_paystacks_own_mode(monkeypatch):
+    from academy import paystack
+
+    v = paystack.Verified(reference="OCH-1", status="success", amount=1, currency="NGN", id="9", fees=0,
+                          channel="card", paid_at=None, mode="live")
+    assert v.settle_body()["verified"]["mode"] == "live"

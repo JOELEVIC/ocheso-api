@@ -794,3 +794,25 @@ def admin_decide_flag(flag_id: UUID, body: FlagDecision, db: UserDb):
 @router.post("/admin/ratings/recompute", summary="Recompute stale Indexes, a batch at a time (admin)")
 def admin_recompute(db: UserDb, limit: int = Query(200, ge=1, le=1000)):
     return _data(db.rpc("academy_recompute_index", {"p_limit": limit}).execute())
+
+
+# -----------------------------------------------------------------------------
+# Launch (week 8, spec §11): the checklist, from the database and this process
+# -----------------------------------------------------------------------------
+WEBHOOK_URL = "https://api.ocheso.com/v1/academy/paystack/webhook"
+
+
+@router.get("/admin/launch", summary="The launch checklist for a country (admin)")
+def admin_launch(db: UserDb, country: str = Query("NG", pattern="^[A-Z]{2}$")):
+    found = _data(db.rpc("academy_launch_check", {"p_country": country}).execute()) or {}
+    mode = settings.paystack_mode
+    mine = [
+        {"key": "academy_enabled", "owner": "founder", "label": "ACADEMY_ENABLED on the API",
+         "ok": settings.ACADEMY_ENABLED, "detail": "on" if settings.ACADEMY_ENABLED else "off"},
+        {"key": "paystack_live", "owner": "founder", "label": "Paystack live keys on the API",
+         "ok": mode == "live", "detail": f"the API holds a {mode} key" if mode != "off" else "no key set",
+         "webhook_url": WEBHOOK_URL},
+        {"key": "mail", "owner": "founder", "label": "RESEND_API_KEY set (receipts and reminders)",
+         "ok": settings.mail_on, "detail": "on" if settings.mail_on else "off: mail waits in the outbox"},
+    ]
+    return {**found, "paystack_mode": mode, "items": mine + list(found.get("items") or [])}

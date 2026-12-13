@@ -54,11 +54,14 @@ class Verified:
     fees: int
     channel: Optional[str]
     paid_at: Optional[str]
+    # Paystack's `domain`: test or live. Falls back to the key's own mode.
+    mode: Optional[str] = None
 
     def settle_body(self) -> dict[str, Any]:
         return {"reference": self.reference,
                 "verified": {"amount": self.amount, "currency": self.currency, "id": self.id, "fees": self.fees,
-                             "channel": self.channel, "paid_at": self.paid_at}}
+                             "channel": self.channel, "paid_at": self.paid_at,
+                             "mode": self.mode if self.mode in ("test", "live") else settings.paystack_mode}}
 
 
 # Tests put an httpx.MockTransport here; None is the real network.
@@ -120,7 +123,7 @@ def verify(reference: str) -> Verified:
         amount=int(data.get("amount") or 0), currency=str(data.get("currency") or ""),
         id=str(data["id"]) if data.get("id") is not None else None,
         fees=int(data.get("fees") or 0), channel=data.get("channel"),
-        paid_at=data.get("paid_at") or data.get("paidAt"))
+        paid_at=data.get("paid_at") or data.get("paidAt"), mode=data.get("domain"))
 
 
 def signature_ok(raw_body: bytes, signature: Optional[str]) -> bool:

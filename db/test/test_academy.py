@@ -1243,4 +1243,29 @@ for t in PRIVATE_TABLES:
     ok, out = sql(f"set role authenticated; set request.jwt.claim.sub = '{STRANGER}'; select 1 from private.{t} limit 1", None)
     check(f"a member can't read private.{t}", not ok, out[:120])
 
+# -----------------------------------------------------------------------------
+# Week 8: the launch checklist, and which mode moved the money
+# -----------------------------------------------------------------------------
+denied("only an admin sees the launch checklist", "select academy_launch_check('NG')", PUPIL, "staff_only")
+LAUNCH = json.loads(allowed("an admin does", "select academy_launch_check('NG')", ADMIN) or "{}")
+ITEMS = {i["key"]: i for i in LAUNCH.get("items", [])}
+check("every database item is there", set(ITEMS) == {"provider", "vat", "staff", "coaches", "guides", "tick",
+                                                     "id_purge", "webhook", "live_lesson", "live_payout", "switches"},
+      str(sorted(ITEMS)))
+check("the VAT position is a person's call, never ticked", ITEMS.get("vat", {}).get("ok") is None)
+check("no live lesson yet: the test-mode ones don't count", ITEMS.get("live_lesson", {}).get("ok") is False,
+      str(ITEMS.get("live_lesson")))
+check("without Vault the ID purge isn't ready", ITEMS.get("id_purge", {}).get("ok") is False)
+LIVE = value("select p.id from payments p join lessons l on l.id = p.lesson_id "
+             "where p.status = 'success' and l.status = 'released' and p.country = 'NG' limit 1")
+if LIVE:
+    value(f"update payments set mode = 'live' where id = '{LIVE}'")
+    after = {i["key"]: i for i in json.loads(allowed("checked again", "select academy_launch_check('NG')", ADMIN))["items"]}
+    check("a live payment on a released lesson ticks it", after["live_lesson"]["ok"] is True, str(after["live_lesson"]))
+    value(f"update payments set mode = null where id = '{LIVE}'")
+else:
+    check("a released, paid lesson exists to test with", False)
+ok_, out_ = sql(f"update payments set mode = 'sandbox' where id = '{LIVE}'")
+check("a mode is only test or live", not ok_ and "check constraint" in out_, out_)
+
 sys.exit(1 if report() else 0)

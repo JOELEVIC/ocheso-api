@@ -13,6 +13,7 @@ from typing import Any, Callable, Optional
 from postgrest import APIError
 
 from academy import paystack
+from config import settings
 from db import academy_call
 
 log = logging.getLogger("ocheso.academy.money")
@@ -67,7 +68,7 @@ def send_batch(batch_id: str, call: Call = academy_call) -> dict:
     except paystack.PaystackError as e:
         call("ac-payout-sent", {"batch": batch_id, "error": f"{e.code}: {e.detail}"})
         return {"batch": batch_id, "sent": 0, "error": e.code}
-    call("ac-payout-sent", {"batch": batch_id, "transfers": [
+    call("ac-payout-sent", {"batch": batch_id, "mode": settings.paystack_mode, "transfers": [
         {"reference": a.get("reference"), "transfer_code": a.get("transfer_code")} for a in answer]})
     return {"batch": batch_id, "sent": len(answer)}
 

@@ -75,7 +75,8 @@ class FakePaystack:
             fees = min(200000, int(t["amount"] * 0.015) + (10000 if t["amount"] >= 250000 else 0))
             return httpx.Response(200, json={"status": True, "data": {
                 "reference": ref, "status": "success" if t["paid"] else "ongoing", "amount": t["amount"],
-                "currency": t["currency"], "id": 4100000 + len(self.tx), "fees": fees, "channel": "card"}})
+                "currency": t["currency"], "id": 4100000 + len(self.tx), "fees": fees, "channel": "card",
+                "domain": "test"}})
         if path == "/bank":
             return httpx.Response(200, json={"status": True, "data": [
                 {"name": "Guaranty Trust Bank", "code": "058", "active": True}]})
@@ -347,6 +348,20 @@ check("8. the student has half the price back as credit",
 check("8. the lesson is closed", sql(f"select status from lessons where id = '{L4}'") not in ("disputed", "booked"),
       sql(f"select status from lessons where id = '{L4}'"))
 books("8. split")
+
+check("every card payment says it was test mode",
+      sql("select count(*) from payments where provider = 'paystack' and status <> 'initialized' and mode is distinct from 'test'") == "0"
+      and int(sql("select count(*) from payments where mode = 'test'") or 0) >= 4)
+check("and so does the payout", sql("select count(*) from payouts where mode = 'test'") == "1",
+      sql("select json_agg(row(reference, mode))::text from payouts"))
+launch = expect("the launch checklist reads it all", admin.get(f"{A}/admin/launch?country=NG")) or {}
+items = {i["key"]: i for i in launch.get("items", [])}
+check("test-mode money doesn't prove the live loop",
+      items.get("live_lesson", {}).get("ok") is False and items.get("live_payout", {}).get("ok") is False
+      and items.get("paystack_live", {}).get("ok") is False, str({k: items.get(k) for k in ("live_lesson", "live_payout")}))
+check("webhooks arrived, and the switches are on",
+      items.get("webhook", {}).get("ok") is True and items.get("switches", {}).get("ok") is True)
+check("the checklist never shows the key", KEY not in json.dumps(launch))
 
 tick("audit")
 check("the audit job finds no drift", sql("select count(*) from (select txn_id from private.ledger_entries "

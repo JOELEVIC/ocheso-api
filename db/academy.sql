@@ -2707,6 +2707,7 @@ begin
   update payments
      set status = 'success', provider_tx_id = v ->> 'id', provider_fee_minor = fee, channel = v ->> 'channel',
          paid_at = coalesce((v ->> 'paid_at')::timestamptz, now()), raw = v,
+         mode = case when v ->> 'mode' in ('test', 'live') then v ->> 'mode' end,
          outcome = case when booked then 'booked' else 'slot_lost_credited' end
    where id = p.id;
 
@@ -3496,7 +3497,8 @@ begin
     return jsonb_build_object('ok', false);
   end if;
   for t in select * from jsonb_array_elements(coalesce(body -> 'transfers', '[]'::jsonb)) loop
-    update payouts set transfer_code = coalesce(t ->> 'transfer_code', transfer_code)
+    update payouts set transfer_code = coalesce(t ->> 'transfer_code', transfer_code),
+                       mode = case when body ->> 'mode' in ('test', 'live') then body ->> 'mode' else mode end
      where reference = t ->> 'reference' and batch_id = (body ->> 'batch')::uuid;
   end loop;
   update payout_batches set status = 'sent', sent_at = now(), last_error = null
@@ -5508,6 +5510,102 @@ revoke all on function public.academy_staff_list() from public, anon;
 revoke all on function public.academy_set_staff_named(text, text, text, boolean) from public, anon;
 grant execute on function public.academy_staff_list() to authenticated;
 grant execute on function public.academy_set_staff_named(text, text, text, boolean) to authenticated;
+
+-- =============================================================================
+-- Week 8: launch. Which Paystack mode moved each naira, and the §11 checklist
+-- read from the database so nobody has to remember what's done.
+-- =============================================================================
+
+-- 'test' or 'live': Paystack's own `domain` for a payment (from verify), the
+-- API's key mode for a payout. Null: before week 8, or paid by credit.
+alter table public.payments add column if not exists mode text check (mode in ('test', 'live'));
+alter table public.payouts  add column if not exists mode text check (mode in ('test', 'live'));
+
+-- The launch checklist (spec §11) for one country, for admins. Each item:
+-- {key, label, ok, detail, owner}. ok is null where only a person can say
+-- (the VAT position). The API adds what only it knows (its keys and switches).
+create or replace function public.academy_launch_check(p_country text default 'NG')
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+declare
+  c        public.academy_countries;
+  items    jsonb := '[]'::jsonb;
+  missing  text[];
+  n        bigint;
+  last_at  timestamptz;
+  t        private.academy_tick_settings;
+  pay_ref  text;
+  out_ref  text;
+begin
+  if not private.academy_is('admin') then
+    perform private.ac_fail(403, 'staff_only', 'Only an academy admin can see the launch checklist.');
+  end if;
+  select * into c from academy_countries where code = upper(p_country);
+  if c.code is null then
+    perform private.ac_fail(404, 'not_found', 'No such country.');
+  end if;
+
+  items := items || jsonb_build_object('key', 'provider', 'owner', 'founder', 'label', 'A payment provider for ' || c.name,
+    'ok', c.provider is not null, 'detail', coalesce(c.provider, 'none set'));
+
+  items := items || jsonb_build_object('key', 'vat', 'owner', 'founder', 'label', 'VAT on commission confirmed with an accountant',
+    'ok', null, 'detail', trim_scale(round(c.vat_bps / 100.0, 2))::text || '% is set; only the accountant can say it is right');
+
+  select array_agg(r) into missing from unnest(array['reviewer', 'support', 'finance', 'editor']) r
+   where not exists (select 1 from academy_staff s where s.role = r and (s.country = c.code or s.country is null));
+  items := items || jsonb_build_object('key', 'staff', 'owner', 'founder', 'label', 'Reviewer, support, finance and editor named',
+    'ok', missing is null, 'detail', case when missing is null then 'all four held'
+                                          else 'nobody holds: ' || array_to_string(missing, ', ') end);
+
+  select count(*) into n from coaches k join academy_members m on m.profile_id = k.profile_id
+   where k.status = 'listed' and m.country = c.code;
+  items := items || jsonb_build_object('key', 'coaches', 'owner', 'founder', 'label', '30 coaches listed',
+    'ok', n >= 30, 'detail', n || ' listed');
+
+  select count(*) into n from articles where kind = 'guide' and status = 'published'
+     and (country = c.code or country is null);
+  items := items || jsonb_build_object('key', 'guides', 'owner', 'founder', 'label', '10 guides published',
+    'ok', n >= 10, 'detail', n || ' published');
+
+  select * into t from private.academy_tick_settings where id = 1;
+  select max(at) into last_at from private.academy_kicks;
+  items := items || jsonb_build_object('key', 'tick', 'owner', 'system', 'label', 'The academy tick runs',
+    'ok', coalesce(t.enabled, false) and t.tick_url is not null and last_at > now() - interval '15 minutes',
+    'detail', case when not coalesce(t.enabled, false) then 'switched off in private.academy_tick_settings'
+                   when t.tick_url is null then 'no tick_url set'
+                   when last_at is null then 'never kicked'
+                   else 'last kicked ' || to_char(last_at at time zone c.timezone, 'DD Mon HH24:MI') end);
+
+  items := items || jsonb_build_object('key', 'id_purge', 'owner', 'founder', 'label', 'ID images can be deleted (Vault secrets)',
+    'ok', private.ac_secret('academy_storage_key') is not null and private.ac_secret('academy_storage_url') is not null,
+    'detail', case when private.ac_secret('academy_storage_key') is null then 'academy_storage_key not in Vault'
+                   when private.ac_secret('academy_storage_url') is null then 'academy_storage_url not in Vault'
+                   else 'both set' end);
+
+  select max(at) into last_at from private.academy_webhook_seen;
+  items := items || jsonb_build_object('key', 'webhook', 'owner', 'founder', 'label', 'Paystack webhooks arrive',
+    'ok', last_at is not null, 'detail', coalesce('last one ' || to_char(last_at at time zone c.timezone, 'DD Mon HH24:MI'),
+                                                   'none received yet'));
+
+  select p.reference into pay_ref from payments p join lessons l on l.id = p.lesson_id
+   where p.mode = 'live' and p.status = 'success' and p.country = c.code and l.status = 'released'
+   order by p.paid_at limit 1;
+  items := items || jsonb_build_object('key', 'live_lesson', 'owner', 'founder', 'label', 'A real lesson paid and released',
+    'ok', pay_ref is not null, 'detail', coalesce(pay_ref, 'no live payment has reached a released lesson'));
+
+  select o.reference into out_ref from payouts o join payout_batches b on b.id = o.batch_id
+   where o.mode = 'live' and o.status = 'success' and b.country = c.code order by o.settled_at limit 1;
+  items := items || jsonb_build_object('key', 'live_payout', 'owner', 'founder', 'label', 'A real payout received',
+    'ok', out_ref is not null, 'detail', coalesce(out_ref, 'no live payout has succeeded'));
+
+  items := items || jsonb_build_object('key', 'switches', 'owner', 'founder', 'label', c.name || ' payments and payouts on',
+    'ok', c.payments_on and c.payouts_on,
+    'detail', 'payments ' || case when c.payments_on then 'on' else 'off' end
+              || ', payouts ' || case when c.payouts_on then 'on' else 'off' end);
+
+  return jsonb_build_object('country', c.code, 'terms_version', private.ac_terms_version(), 'items', items);
+end $$;
+revoke all on function public.academy_launch_check(text) from public, anon;
+grant execute on function public.academy_launch_check(text) to authenticated;
 
 -- -----------------------------------------------------------------------------
 -- Who may call what (week 7)
