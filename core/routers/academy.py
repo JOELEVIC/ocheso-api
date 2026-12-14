@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import date
 from typing import Optional
 from uuid import UUID
 
@@ -34,7 +35,7 @@ from config import settings
 from db import CallerDb, Refusal, UserDb, academy_call, rows
 from schemas.academy import (AvailabilitySlot, CoachPause, CoachReview, CoachStatusIn, CoachSubmit, CoachUpdate,
                              CountryChange, DisputeDecision, PayoutAccountIn, ArticleIn, ArticleStatusIn, BoardIn,
-                             EventIn, FlagDecision, FlagRaise, GoalIn, GuideStepIn, HideReviewIn, HomeworkCheck, HomeworkIn, HomeworkSubmit,
+                             EventIn, FlagDecision, IdProofIn, FlagRaise, GoalIn, GuideStepIn, HideReviewIn, HomeworkCheck, HomeworkIn, HomeworkSubmit,
                              MessageIn, ReviewIn, DisputeIn, StaffNamed, HoldIn, JoinIn, LessonUpdate, LinkDecision,
                              LinkIn, MemberUpdate, PayIn, RolesIn, StaffChange, TimeOffIn, WaitlistIn)
 
@@ -206,6 +207,13 @@ def check_link(link_id: str, db: UserDb):
                            "Save your profile, then check again.", code="proof_not_found")
     return academy_call("ac-link-verify", {"by": claim["profile_id"], "link": claim["id"],
                                            "ratings": profile.ratings, "title": profile.title})
+
+
+@router.post("/ratings/links/{link_id}/id-proof", summary="Send the ID document for a FIDE claim")
+def link_id_proof(link_id: UUID, body: IdProofIn, db: UserDb):
+    """The file goes straight from the browser to Storage under the player's
+    own token; only its path comes here (spec §3.4 step 3)."""
+    return _data(db.rpc("academy_link_id_proof", {"p_link": str(link_id), "p_path": body.path}).execute())
 
 
 @router.delete("/ratings/links/{link_id}", status_code=204, summary="Remove a linked rating")
@@ -494,6 +502,19 @@ def admin_lessons(db: UserDb, status: str = Query("disputed", pattern="^(dispute
     return _data(db.rpc("academy_lesson_queue", {"p_status": status}).execute())
 
 
+@router.get("/admin/lessons/search", summary="Find lessons by username, lesson id or status (support)")
+def admin_lesson_search(db: UserDb, q: Optional[str] = Query(None, max_length=60),
+                        status: Optional[str] = Query(None, pattern="^(held|booked|completed|cancelled_student|cancelled_coach|"
+                                                                    "no_show_student|no_show_coach|disputed|refunded|released)$"),
+                        limit: int = Query(50, ge=1, le=200)):
+    return _data(db.rpc("academy_lesson_search", {"p_q": q, "p_status": status, "p_limit": limit}).execute())
+
+
+@router.get("/admin/coaches/cancellations", summary="Coaches who cancelled or didn't come, last 30 days (support)")
+def admin_coach_cancellations(db: UserDb):
+    return _data(db.rpc("academy_coach_cancellations", {}).execute())
+
+
 @router.post("/admin/lessons/{lesson_id}/decide", summary="Decide a dispute: release, refund or split (support)")
 def admin_decide(lesson_id: UUID, body: DisputeDecision, db: UserDb):
     if body.outcome == "split" and body.student_bps is None:
@@ -597,6 +618,22 @@ def admin_accept_account(coach_id: UUID, db: UserDb):
 @router.get("/admin/money", summary="Payout batches, refunds and the books (finance)")
 def admin_money(db: UserDb, country: str = Query("NG", pattern="^[A-Z]{2}$")):
     return _data(db.rpc("academy_money", {"p_country": country}).execute())
+
+
+@router.get("/admin/reconcile", summary="Our payments and payouts against Paystack's, for up to 31 days (finance)")
+def admin_reconcile(db: UserDb, country: str = Query("NG", pattern="^[A-Z]{2}$"),
+                    day_from: date = Query(alias="from"), day_to: date = Query(alias="to")):
+    ours = _data(db.rpc("academy_reconcile_rows", {"p_country": country, "p_from": day_from.isoformat(),
+                                                   "p_to": day_to.isoformat()}).execute()) or {}
+    if not paystack.enabled():
+        raise Refusal(503, "Reconciling needs Paystack switched on.", code="payments_unavailable")
+    try:
+        charges = paystack.transactions(day_from.isoformat(), day_to.isoformat())
+        transfers = paystack.transfers(day_from.isoformat(), day_to.isoformat())
+    except paystack.PaystackError as e:
+        raise _paystack(e)
+    return {"country": country, "from": day_from.isoformat(), "to": day_to.isoformat(),
+            "paystack_mode": settings.paystack_mode, **money.reconcile(ours, charges, transfers)}
 
 
 @router.post("/admin/payouts/build", summary="Build this week's payout batch now (finance)")

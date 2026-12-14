@@ -387,6 +387,23 @@ allowed("a Nigeria reviewer sees the claim with the list's row beside it",
         "select academy_link_queue('claimed') -> 0 -> 'fide' ->> 'name'", ADMIN2, "Okafor, Adaeze")
 denied("a reviewer for another country can't decide it", f"select academy_verify_link('{fide.get('id')}', true)",
        SUPPORT_GH, "staff_only")
+denied("a FIDE claim isn't verified before the player sends an ID document",
+       f"select academy_verify_link('{fide.get('id')}', true)", ADMIN2, "id_proof_missing")
+denied("an ID document that wasn't uploaded is refused",
+       f"select academy_link_id_proof('{fide.get('id')}', '{ADULT}/id/missing.jpg')", ADULT, "invalid_upload")
+denied("someone else's path is refused",
+       f"select academy_link_id_proof('{fide.get('id')}', '{EDGE}/id/fide.jpg')", ADULT, "invalid_upload")
+allowed("the player uploads an ID document for the claim",
+        f"insert into storage.objects (bucket_id, name) values ('academy-private', '{ADULT}/id/fide.jpg')", ADULT)
+allowed("and sends it", f"select academy_link_id_proof('{fide.get('id')}', '{ADULT}/id/fide.jpg') ->> 'id_proof_sent'",
+        ADULT, "true")
+denied("nobody else can send it", f"select academy_link_id_proof('{fide.get('id')}', '{ADULT}/id/fide.jpg')", EDGE,
+       "not_found")
+allowed("the player sees it was sent",
+        "select bool_or((x ->> 'id_proof_sent')::boolean) from jsonb_array_elements(academy_ratings() -> 'links') x",
+        ADULT, "t")
+allowed("the reviewer sees the document's path in the queue",
+        "select academy_link_queue('claimed') -> 0 ->> 'id_proof_path'", ADMIN2, f"{ADULT}/id/fide.jpg")
 allowed("the reviewer verifies it", f"select academy_verify_link('{fide.get('id')}', true, 'ID checked') ->> 'status'",
         ADMIN2, "verified")
 three = ix.compute([ix.Source("lichess", "rapid", 2000, games=300), ix.Source("fide", "classical", 1750),
@@ -510,7 +527,7 @@ denied("only id/ and sample/ folders",
 allowed("another member can't see the ID",
         f"select count(*) from storage.objects where name like '{ADULT}/%'", EDGE, "0")
 allowed("a reviewer for the coach's country can",
-        f"select count(*) from storage.objects where name like '{ADULT}/%'", ADMIN2, "1")
+        f"select count(*) from storage.objects where name like '{ADULT}/id/passport%'", ADMIN2, "1")
 allowed("support for another country can't",
         f"select count(*) from storage.objects where name like '{ADULT}/%'", SUPPORT_GH, "0")
 
@@ -1267,5 +1284,81 @@ else:
     check("a released, paid lesson exists to test with", False)
 ok_, out_ = sql(f"update payments set mode = 'sandbox' where id = '{LIVE}'")
 check("a mode is only test or live", not ok_ and "check constraint" in out_, out_)
+
+
+# -----------------------------------------------------------------------------
+# Week 9: emails nothing sent, the links refresh, support search, reconcile
+# -----------------------------------------------------------------------------
+def mails(kind: str, to: str, where: str = "true") -> int:
+    return int(value(f"select count(*) from private.mail_outbox where kind = '{kind}' and to_user = '{to}' and {where}"))
+
+
+check("a student's cancellation emails the student", mails("academy-cancelled", PUPIL, "data ->> 'by' = 'student'") >= 1)
+check("and the coach", mails("academy-cancelled", COACH, "data ->> 'by' = 'student'") >= 1)
+check("a coach's cancellation tells the student it's credit",
+      int(value("select count(*) from private.mail_outbox o join lessons l on l.id = (o.data ->> 'lesson')::uuid "
+                 "where o.kind = 'academy-cancelled' and o.to_user = l.student_id and o.data ->> 'by' = 'coach' "
+                 "and o.data ->> 'refund' = 'credit'")) >= 1)
+L4_STUDENT = value(f"select student_id from lessons where id = '{L4}'")
+check("a no-show report emails the side said not to have come", mails("academy-noshow", L4_STUDENT) == 1
+      and mails("academy-noshow", COACH) == 0)
+check("the dispute raised emails both sides", mails("academy-dispute", COACH, "data ->> 'stage' = 'raised'") >= 1
+      and mails("academy-dispute", L4_STUDENT, "data ->> 'stage' = 'raised'") >= 1)
+check("the decision emails both sides", mails("academy-dispute", L4_STUDENT, "data ->> 'outcome' = 'split:5000'") == 1
+      and mails("academy-dispute", COACH, "data ->> 'outcome' = 'split:5000'") == 1)
+check("the coach hears they're listed", mails("academy-coach", ADULT, "data ->> 'event' = 'listed'") >= 1)
+check("and paused by staff", mails("academy-coach", ADULT, "data ->> 'event' = 'paused'") >= 1)
+check("and removed", mails("academy-coach", ADULT, "data ->> 'event' = 'removed'") == 1)
+check("the FIDE decision is emailed", mails("academy-fide", ADULT, "(data ->> 'ok')::boolean") == 1)
+
+# A payment that lands after the slot went.
+SLOT = value(f"insert into payments (reference, provider, country, payer_id, amount_minor, currency, credit_used_minor, "
+             f"charge_minor, status) values ('OCH-{uuid.uuid4().hex[:16].upper()}', 'paystack', 'NG', '{PUPIL}', 100000, "
+             f"'NGN', 0, 100000, 'initialized') returning reference")
+value(f"update payments set status = 'success', outcome = 'slot_lost_credited' where reference = '{SLOT}'")
+check("a payment after the slot went is emailed as credit", mails("academy-slot-lost", PUPIL,
+      f"data ->> 'reference' = '{SLOT}'") == 1)
+
+# The daily refresh of linked ratings.
+LICH = value(f"select id from linked_ratings where profile_id = '{ADULT}' and system = 'lichess' and status = 'verified'")
+if LICH:
+    value(f"update linked_ratings set fetched_at = now() - interval '2 days' where id = '{LICH}'")
+    todo = allowed("the tick lists links not read for a day",
+                   f"select academy_call({signed('ac-tick-links', {'limit': 50})}) -> 'links'", ANON)
+    check("including this one", LICH in (todo or ""), todo or "")
+    allowed("a failed read keeps the ratings and waits a day",
+            f"select academy_call({signed('ac-link-refresh', {'link': LICH, 'failed': 'account_closed'})}) ->> 'noted'",
+            ANON, "true")
+    check("so it isn't listed again today", LICH not in (value(
+        f"select academy_call({signed('ac-tick-links', {'limit': 50})}) -> 'links'") or ""))
+else:
+    check("a verified Lichess link exists to test with", False)
+check("the links job is on the tick's list", value("select count(*) from private.academy_jobs where name = 'links'") == "1")
+
+# Support: search and cancellation counts.
+COACH_NAME = value(f"select username from profiles where id = '{COACH}'")
+denied("students can't search lessons", "select academy_lesson_search()", PUPIL, "staff_only")
+found = json.loads(allowed("support finds a coach's lessons by username",
+                           f"select academy_lesson_search('@{COACH_NAME}')", SUPPORT_NG) or "[]")
+check("all of them the coach's", bool(found) and all(r["coach"]["id"] == COACH for r in found), str(len(found)))
+allowed("and filters by status", f"select bool_and(x ->> 'status' = 'cancelled_coach') from "
+        f"jsonb_array_elements(academy_lesson_search(null, 'cancelled_coach')) x", SUPPORT_NG, "t")
+allowed("Ghana's support sees none of Nigeria's", "select jsonb_array_length(academy_lesson_search())", SUPPORT_GH, "0")
+allowed("cancellation counts name the coach first", "select academy_coach_cancellations() -> 0 -> 'coach' ->> 'id'",
+        SUPPORT_NG, COACH)
+denied("students can't see them", "select academy_coach_cancellations()", PUPIL, "staff_only")
+
+# Finance: our side of the reconciliation.
+rec = json.loads(allowed("finance gets our payments and payouts for a range",
+                         "select academy_reconcile_rows('NG', current_date - 30, current_date)", ADMIN) or "{}")
+check("with the settled payments in it", any(p.get("status") == "success" for p in rec.get("payments", [])), str(rec)[:200])
+denied("support can't", "select academy_reconcile_rows('NG', current_date - 1, current_date)", SUPPORT_NG, "staff_only")
+denied("ranges are a month at most", "select academy_reconcile_rows('NG', current_date - 60, current_date)", ADMIN,
+       "invalid_range")
+
+# The ID purge counts players' FIDE proofs too.
+value(f"update linked_ratings set id_decided_at = now() - interval '31 days' where id_proof_path is not null")
+purge = json.loads(value(f"select academy_call({signed('ac-tick-purge', {})})") or "{}")
+check("the purge counts a FIDE proof 30 days after the decision", int(purge.get("due") or 0) >= 1, str(purge))
 
 sys.exit(1 if report() else 0)

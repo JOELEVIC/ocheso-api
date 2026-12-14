@@ -108,3 +108,56 @@ def webhook_key(name: str, data: dict) -> str:
     if name.startswith("refund."):
         return str(data.get("id") or data.get("refund_id") or "")
     return str(data.get("reference") or data.get("transfer_code") or "")
+
+
+def reconcile(ours: dict, theirs_charges: list[dict], theirs_transfers: list[dict]) -> dict:
+    """Our payments and payouts against Paystack's listing for the same days
+    (spec §7). Pure: the route fetches both sides. Only academy references
+    (OCH- charges, OCHP- transfers) are compared; anything else on the
+    Paystack account is someone else's business."""
+    problems: list[dict] = []
+    paid = {p["reference"]: p for p in ours.get("payments") or [] if p.get("status") in ("success", "refunded", "refunded_part")}
+    seen = set()
+    for t in theirs_charges:
+        ref = t.get("reference") or ""
+        if not paystack.REFERENCE.match(ref):
+            continue
+        seen.add(ref)
+        p = paid.get(ref)
+        if p is None:
+            problems.append({"kind": "charge_not_settled", "reference": ref, "amount_minor": t.get("amount"),
+                             "detail": "Paystack has a successful charge we never settled."})
+        elif int(t.get("amount") or 0) != int(p["charge_minor"]) or t.get("currency") != p["currency"]:
+            problems.append({"kind": "charge_amount", "reference": ref, "ours": p["charge_minor"],
+                             "theirs": t.get("amount"), "detail": "The amounts differ."})
+        elif t.get("fees") is not None and int(t["fees"]) != int(p.get("fee_minor") or 0):
+            problems.append({"kind": "charge_fee", "reference": ref, "ours": p.get("fee_minor"), "theirs": t["fees"],
+                             "detail": "Paystack's fee differs from the one we booked."})
+    for ref, p in paid.items():
+        if ref not in seen:
+            problems.append({"kind": "charge_missing", "reference": ref, "amount_minor": p["charge_minor"],
+                             "detail": "We settled a charge Paystack's listing doesn't show."})
+    sent = {o["reference"]: o for o in ours.get("payouts") or [] if o.get("status") in ("pending", "success")}
+    tseen = set()
+    for t in theirs_transfers:
+        ref = t.get("reference") or ""
+        if not ref.startswith("OCHP-"):
+            continue
+        tseen.add(ref)
+        o = sent.get(ref)
+        if o is None:
+            problems.append({"kind": "transfer_unknown", "reference": ref, "amount_minor": t.get("amount"),
+                             "detail": f"Paystack shows a transfer ({t.get('status')}) we don't count as sent."})
+        elif int(t.get("amount") or 0) != int(o["amount_minor"]):
+            problems.append({"kind": "transfer_amount", "reference": ref, "ours": o["amount_minor"],
+                             "theirs": t.get("amount"), "detail": "The amounts differ."})
+        elif o["status"] == "success" and t.get("status") not in ("success",):
+            problems.append({"kind": "transfer_status", "reference": ref, "ours": o["status"],
+                             "theirs": t.get("status"), "detail": "We marked it paid; Paystack doesn't."})
+    for ref, o in sent.items():
+        if ref not in tseen:
+            problems.append({"kind": "transfer_missing", "reference": ref, "amount_minor": o["amount_minor"],
+                             "detail": "We count this payout as sent; Paystack's listing doesn't show it."})
+    return {"charges": {"ours": len(paid), "theirs": len(seen)},
+            "transfers": {"ours": len(sent), "theirs": len(tseen)},
+            "problems": problems, "ok": not problems}

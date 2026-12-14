@@ -364,6 +364,13 @@ def _academy(template: str, data: dict) -> dict:
         return _notice(f"{kind.capitalize()} {soon}: {at}", lines, lessons, "Ocheso Academy")
     if template == "academy_payout":
         amount = naira(data.get("amount_minor"), data.get("currency") or "NGN")
+        if data.get("status") in ("failed", "reversed"):
+            return _notice(f"Your payout of {amount} didn't arrive",
+                           [f"Your bank {'reversed' if data.get('status') == 'reversed' else 'refused'} the transfer of "
+                            f"{amount}. The money is back in your Ocheso balance and nothing is lost.",
+                            "Check your payout account in Coach Studio. We'll send it again with the next weekly payout. "
+                            f"Reference: {data.get('reference') or '-'}."],
+                           ("Coach Studio", f"{settings.SITE_URL}/academy/coach"), "Ocheso Academy")
         return _notice(f"{amount} is on its way to your bank",
                        [f"We've sent your Ocheso Academy earnings of {amount} to your bank account.",
                         "Most banks show it within a few hours. "
@@ -403,6 +410,107 @@ def _academy(template: str, data: dict) -> dict:
                        [f"The refund to your card didn't go through, so {amount} is now credit on your account.",
                         "It's ready to use for your next lesson, and it doesn't expire."],
                        lessons, "Ocheso Academy")
+    if template == "academy_cancelled":
+        price = naira(data.get("price_minor"), data.get("currency") or "NGN")
+        by_me = data.get("by") == data.get("role")
+        if data.get("role") == "student":
+            head = f"Cancelled: {kind} with {other}, {at}"
+            first = ("You cancelled" if by_me else f"{other} cancelled") + f" your {mins}-minute {kind} on {at}."
+            money_line = (f"The full {price} is back as credit on your account, ready for your next lesson."
+                          if data.get("refund") == "credit" else
+                          "It was less than 24 hours before the lesson, so the coach is paid as booked.")
+        else:
+            head = f"Cancelled: {kind} with {other}, {at}"
+            first = ("You cancelled" if by_me else f"{other} cancelled") + f" the {mins}-minute {kind} on {at}."
+            if data.get("by") == "coach":
+                money_line = "Your student gets the full price back as credit. Three cancellations in 30 days pause your listing."
+            elif data.get("refund") == "credit":
+                money_line = "It was more than 24 hours ahead, so your student gets the price back as credit."
+            else:
+                money_line = "It was less than 24 hours ahead, so you're paid for it as booked."
+        return _notice(head, [first, money_line, "The time is free again."], lessons, "Ocheso Academy")
+    if template == "academy_noshow":
+        return _notice(f"Reported as a no-show: {kind} on {at}",
+                       [f"{other} reported that you didn't come to the {mins}-minute {kind} on {at}.",
+                        "If you were there, dispute it in My lessons within 24 hours of the lesson's end. "
+                        "Otherwise the money moves as reported."],
+                       lessons, "Ocheso Academy")
+    if template == "academy_dispute":
+        if data.get("stage") == "raised":
+            return _notice(f"In dispute: {kind} with {other}, {at}",
+                           [f"The {mins}-minute {kind} on {at} is in dispute. The money stays held until our support "
+                            "team decides, usually within two working days.",
+                            "You'll get an email with the decision."],
+                           lessons, "Ocheso Academy")
+        outcome = str(data.get("outcome") or "")
+        if outcome == "release":
+            said = "it was released to the coach"
+        elif outcome == "refund":
+            said = "the full price went back to the student as credit"
+        elif outcome == "refund_card":
+            said = "the full price was refunded to the student's card"
+        elif outcome.startswith("split:"):
+            try:
+                pct = int(outcome.split(":", 1)[1]) / 100
+                said = f"it was split: {pct:g}% back to the student as credit, the rest to the coach"
+            except ValueError:
+                said = "it was split between the student and the coach"
+        else:
+            said = "it was settled"
+        return _notice(f"Dispute decided: {kind} on {at}",
+                       [f"Our support team decided the dispute about the {kind} on {at}: {said}.",
+                        "If something is still wrong, reply to this email."],
+                       lessons, "Ocheso Academy")
+    if template == "academy_slot_lost":
+        amount = naira(data.get("amount_minor"), data.get("currency") or "NGN")
+        return _notice(f"Your payment of {amount} is now credit",
+                       [f"Your payment of {amount} came through after the 15-minute hold on the time had ended, "
+                        "and the time was no longer free.",
+                        "The full amount is credit on your account. Use it to book any coach, or the same coach at "
+                        f"another time. Payment reference: {data.get('reference') or '-'}."],
+                       ("Find a time", f"{settings.SITE_URL}/academy/coaches"), "Ocheso Academy")
+    if template == "academy_coach":
+        studio = ("Coach Studio", f"{settings.SITE_URL}/academy/coach")
+        note = (data.get("note") or "").strip()
+        ev = data.get("event")
+        if ev == "listed":
+            return _notice("You're listed on Ocheso Academy",
+                           ["Your coach profile is live. Students can find you, book and pay.",
+                            "Share your invite link from Coach Studio: students who join through it pay a lower "
+                            "commission on your lessons."], studio, "Ocheso Academy")
+        if ev == "id_passed":
+            line = ("Your ID check passed and your sample lesson was approved. We'll list you as soon as "
+                    "everything on your checklist is done." if data.get("sample_ok") else
+                    "Your ID check passed. Next, a reviewer watches your sample lesson.")
+            return _notice("Your ID check passed", [line], studio, "Ocheso Academy")
+        if ev in ("id_failed", "sample_failed"):
+            what = "ID document" if ev == "id_failed" else "sample lesson"
+            return _notice(f"Your {what} needs another look",
+                           [f"A reviewer sent your {what} back." + (f" Their note: {note}" if note else ""),
+                            "Fix it in Coach Studio and send your application again."], studio, "Ocheso Academy")
+        if ev == "paused":
+            return _notice("Your coach listing is paused",
+                           ["Students can't book you for now." + (f" Reason: {note}" if note else ""),
+                            "Lessons already booked go ahead. Reply to this email to talk to us."],
+                           studio, "Ocheso Academy")
+        if ev == "removed":
+            return _notice("Your coach listing was removed",
+                           ["You're no longer listed as a coach on Ocheso Academy." + (f" Reason: {note}" if note else ""),
+                            "Money you're owed is still paid out as usual. Reply to this email if you think this is a mistake."],
+                           studio, "Ocheso Academy")
+        raise Unrenderable(f"unknown coach event {ev!r}")
+    if template == "academy_fide":
+        ratings = ("Your ratings", f"{settings.SITE_URL}/academy/ratings")
+        note = (data.get("note") or "").strip()
+        if data.get("ok"):
+            return _notice("Your FIDE rating is verified",
+                           [f"FIDE ID {data.get('fide_id') or ''} is now verified as yours, and it counts towards your "
+                            "Ocheso Index."], ratings, "Ocheso Academy")
+        return _notice("We couldn't verify your FIDE ID",
+                       [f"A reviewer couldn't confirm that FIDE ID {data.get('fide_id') or ''} is yours."
+                        + (f" Their note: {note}" if note else ""),
+                        "You can remove the claim and try again with a clearer ID document."],
+                       ratings, "Ocheso Academy")
     raise Unrenderable(f"unknown template {template!r}")
 
 

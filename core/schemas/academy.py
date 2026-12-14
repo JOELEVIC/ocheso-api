@@ -127,6 +127,15 @@ class TimeOffIn(BaseModel):
     ends_at: str = Field(alias="to", min_length=10, max_length=40)
 
 
+class IdProofIn(BaseModel):
+    """A player's ID document for a FIDE claim: their own upload in the
+    academy-private bucket, under <their id>/id/."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(max_length=200)
+
+
 class CoachSubmit(BaseModel):
     """Paths are the coach's own uploads in the academy-private bucket."""
 

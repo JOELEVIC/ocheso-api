@@ -14,6 +14,7 @@ import logging
 import time
 from typing import Any, Callable
 
+from academy import links as rating_links
 from academy import money, paystack
 from config import settings
 from db import academy_call, system_call
@@ -56,6 +57,8 @@ def _run(job: str, call: Call) -> Any:
         return _open(call)
     if job == "mail":
         return _mail()
+    if job == "links":
+        return _links(call)
     if job == "audit":
         report = call("ac-tick-audit", {}) or {}
         if report.get("unbalanced_txns") or report.get("total"):
@@ -124,6 +127,32 @@ def _open(call: Call) -> dict:
     for batch in work.get("batches_to_send") or []:
         money.send_batch(batch, call)
         out["batches_sent"] += 1
+    return out
+
+
+def _links(call: Call, budget_s: float = 15.0, clock: Callable[[], float] = time.monotonic) -> dict:
+    """The daily refresh of verified Lichess and Chess.com links (spec §5): a
+    few at a time, one request after another, never in parallel. A site that
+    can't be read is noted and the link waits a day; its ratings stay."""
+    began = clock()
+    todo = (call("ac-tick-links", {"limit": 8}) or {}).get("links") or []
+    out = {"refreshed": 0, "failed": 0, "left": 0}
+    for i, link in enumerate(todo):
+        if clock() - began > budget_s:
+            out["left"] = len(todo) - i
+            break
+        try:
+            profile = rating_links.read(link["system"], link["external_id"], None)
+        except rating_links.LinkError as e:
+            if e.code in ("site_busy", "site_unreachable"):
+                # The site, not the account: stop for now, try again next run.
+                out["left"] = len(todo) - i
+                break
+            call("ac-link-refresh", {"link": link["id"], "failed": e.code})
+            out["failed"] += 1
+            continue
+        call("ac-link-refresh", {"link": link["id"], "ratings": profile.ratings, "title": profile.title or ""})
+        out["refreshed"] += 1
     return out
 
 

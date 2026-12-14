@@ -249,3 +249,44 @@ def refund_status(refund_id: str) -> str:
         raise PaystackError(404, "not_found", "No such refund.")
     data = _call("GET", f"/refund/{refund_id}")
     return str(data.get("status") or "unknown")
+
+
+def _pages(path: str, params: dict[str, Any], max_pages: int = 20) -> list[dict[str, Any]]:
+    """Every row of a listing endpoint (transaction, transfer), 100 a page."""
+    if not enabled():
+        raise PaystackError(503, "payments_unavailable", "Payments aren't switched on yet.")
+    out: list[dict[str, Any]] = []
+    try:
+        with _client() as client:
+            for page in range(1, max_pages + 1):
+                resp = client.get(path, params={**params, "perPage": 100, "page": page})
+                try:
+                    body = resp.json()
+                except ValueError:
+                    body = {}
+                if resp.status_code >= 400 or not body.get("status"):
+                    raise PaystackError(502, "provider_refused", "The payment provider refused the listing.")
+                rows = body.get("data") or []
+                out.extend(r for r in rows if isinstance(r, dict))
+                meta = body.get("meta") or {}
+                if len(rows) < 100 or page >= int(meta.get("pageCount") or page):
+                    break
+    except httpx.HTTPError:
+        raise PaystackError(502, "provider_unreachable", "We couldn't reach the payment provider. Try again.")
+    return out
+
+
+def transactions(day_from: str, day_to: str) -> list[dict[str, Any]]:
+    """Successful charges between two dates (YYYY-MM-DD, both included)."""
+    rows = _pages("/transaction", {"from": day_from, "to": f"{day_to}T23:59:59Z", "status": "success"})
+    return [{"reference": r.get("reference"), "amount": r.get("amount"), "currency": r.get("currency"),
+             "fees": r.get("fees"), "paid_at": r.get("paid_at") or r.get("paidAt"), "domain": r.get("domain")}
+            for r in rows]
+
+
+def transfers(day_from: str, day_to: str) -> list[dict[str, Any]]:
+    """Transfers between two dates (YYYY-MM-DD, both included), any status."""
+    rows = _pages("/transfer", {"from": day_from, "to": f"{day_to}T23:59:59Z"})
+    return [{"reference": r.get("reference"), "amount": r.get("amount"), "currency": r.get("currency"),
+             "status": r.get("status"), "created_at": r.get("createdAt") or r.get("created_at")}
+            for r in rows]

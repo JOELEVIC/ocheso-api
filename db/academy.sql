@@ -377,6 +377,12 @@ create table if not exists public.linked_ratings (
   updated_at  timestamptz not null default now(),
   unique (profile_id, system)
 );
+-- A player's FIDE identity proof (spec §3.4 step 3): an ID document in the
+-- private bucket, under <their id>/id/. Deleted 30 days after the decision.
+alter table public.linked_ratings add column if not exists id_proof_path text;
+alter table public.linked_ratings add column if not exists id_proof_at timestamptz;
+alter table public.linked_ratings add column if not exists id_decided_at timestamptz;
+alter table public.linked_ratings add column if not exists id_purged_at timestamptz;
 -- One verified owner per FIDE ID or username.
 create unique index if not exists linked_ratings_one_owner
   on public.linked_ratings (system, lower(external_id)) where status = 'verified';
@@ -979,7 +985,9 @@ returns jsonb language sql stable security definer set search_path = public, ext
                  'id', l.id, 'system', l.system, 'external_id', l.external_id, 'status', l.status,
                  'proof_code', case when l.status = 'claimed' then l.proof_code end,
                  'ratings', l.ratings, 'title', l.title, 'fetched_at', l.fetched_at,
-                 'verified_at', l.verified_at, 'note', l.note) order by l.system)
+                 'verified_at', l.verified_at, 'note', l.note,
+                 'id_proof_sent', l.id_proof_path is not null or l.id_purged_at is not null,
+                 'id_proof_at', l.id_proof_at) order by l.system)
                from linked_ratings l where l.profile_id = auth.uid()), '[]'::jsonb),
     'ocheso', coalesce((select jsonb_agg(jsonb_build_object('pool', o.pool, 'rating', round(o.rating),
                  'rd', round(o.rd), 'games', o.games, 'last_at', o.last_at,
@@ -1109,6 +1117,8 @@ begin
   return coalesce((select jsonb_agg(jsonb_build_object(
       'id', l.id, 'system', l.system, 'external_id', l.external_id, 'status', l.status,
       'ratings', l.ratings, 'title', l.title, 'created_at', l.created_at,
+      'id_proof_path', l.id_proof_path, 'id_proof_at', l.id_proof_at,
+      'coach_id_check', (select c.id_check from coaches c where c.profile_id = l.profile_id),
       'member', jsonb_build_object('id', p.id, 'username', p.username, 'display_name', p.display_name,
                                    'country', m.country, 'birth_year', m.birth_year),
       'fide', (select to_jsonb(f) from private.fide_players f
@@ -1138,13 +1148,20 @@ begin
   if l.profile_id = auth.uid() then
     perform private.ac_fail(403, 'own_claim', 'Someone else has to review your own claim.');
   end if;
+  -- FIDE ownership is proven against identity: the player's own ID document,
+  -- or, for a coach, the ID check that the coach queue decides.
+  if p_ok and l.system = 'fide' and l.id_proof_path is null
+     and not exists (select 1 from coaches c where c.profile_id = l.profile_id and c.id_check in ('submitted', 'passed')) then
+    perform private.ac_fail(409, 'id_proof_missing', 'The player hasn''t sent an ID document yet.');
+  end if;
   if p_ok and exists (select 1 from linked_ratings where system = l.system and lower(external_id) = lower(l.external_id)
                         and status = 'verified' and id <> l.id) then
     perform private.ac_fail(409, 'already_linked', 'Another account has already proved this one.');
   end if;
   update linked_ratings
      set status = case when p_ok then 'verified' else 'rejected' end,
-         verified_at = case when p_ok then now() end, verified_by = auth.uid(), note = p_note
+         verified_at = case when p_ok then now() end, verified_by = auth.uid(), note = p_note,
+         id_decided_at = case when id_proof_path is not null then now() end
    where id = p_link returning * into nxt;
   perform private.ac_audit(case when p_ok then 'link.verify' else 'link.reject' end, 'linked_rating', p_link::text,
                            jsonb_build_object('status', l.status), jsonb_build_object('status', nxt.status, 'note', p_note));
@@ -1179,14 +1196,21 @@ begin
 end $$;
 
 -- ac-link-refresh: the daily refresh of a verified Lichess or Chess.com link.
---   {link, ratings, title}
+--   {link, ratings, title}, or {link, failed: reason} when the site couldn't be
+--   read: the ratings stay as they were and the link waits a day.
 create or replace function private.ac_link_refresh(body jsonb)
 returns jsonb language plpgsql security definer set search_path = public, extensions as $$
 declare
   l public.linked_ratings;
 begin
+  if body ? 'failed' then
+    update linked_ratings set fetched_at = now(), note = left('refresh: ' || (body ->> 'failed'), 200)
+     where id = (body ->> 'link')::uuid and status = 'verified' and system in ('lichess', 'chesscom');
+    return jsonb_build_object('refreshed', false, 'noted', found);
+  end if;
   update linked_ratings
-     set ratings = coalesce(body -> 'ratings', ratings), title = nullif(body ->> 'title', ''), fetched_at = now()
+     set ratings = coalesce(body -> 'ratings', ratings), title = nullif(body ->> 'title', ''), fetched_at = now(),
+         note = null
    where id = (body ->> 'link')::uuid and status = 'verified' and system in ('lichess', 'chesscom')
   returning * into l;
   if l.id is null then
@@ -3746,7 +3770,7 @@ create or replace function private.ac_tick_due(body jsonb)
 returns jsonb language plpgsql security definer set search_path = public, extensions as $$
 declare
   cadence constant jsonb := '{"holds": 60, "complete": 600, "release": 600, "reminders": 600, "pending": 300,
-                            "open": 300, "mail": 60, "audit": 86400, "goals": 3600}';
+                            "open": 300, "mail": 60, "audit": 86400, "goals": 3600, "links": 600}';
   k     text;
   due   text[] := '{}';
   last  timestamptz;
@@ -3755,7 +3779,7 @@ declare
 begin
   -- In this order: a lesson completed now can be released in the same tick,
   -- and payouts (below) come after both.
-  for k in select unnest(array['holds', 'pending', 'complete', 'release', 'reminders', 'goals', 'open', 'mail', 'audit']) loop
+  for k in select unnest(array['holds', 'pending', 'complete', 'release', 'reminders', 'goals', 'open', 'mail', 'audit', 'links']) loop
     insert into private.academy_jobs (name) values (k) on conflict do nothing;
     select last_run into last from private.academy_jobs where name = k for update;
     if last is null or last <= now() - make_interval(secs => (cadence ->> k)::int - 5) then
@@ -5447,8 +5471,10 @@ declare
   sent  int := 0;
   due   int;
 begin
-  select count(*) into due from coaches
-   where id_document_path is not null and id_decided_at < now() - interval '30 days';
+  select (select count(*) from coaches
+           where id_document_path is not null and id_decided_at < now() - interval '30 days')
+       + (select count(*) from linked_ratings
+           where id_proof_path is not null and id_decided_at < now() - interval '30 days') into due;
   if due = 0 then
     return jsonb_build_object('due', 0, 'sent', 0);
   end if;
@@ -5466,6 +5492,19 @@ begin
       headers := jsonb_build_object('Authorization', 'Bearer ' || key, 'apikey', key));
     insert into private.academy_purges (path, coach_id, request_id) values (c.id_document_path, c.id, req);
     update coaches set id_document_path = null, id_purged_at = now() where id = c.id;
+    sent := sent + 1;
+  end loop;
+  -- Players' FIDE identity proofs, on the same 30 days.
+  for c in
+    select id, id_proof_path as path from linked_ratings
+     where id_proof_path is not null and id_decided_at < now() - interval '30 days'
+     order by id_decided_at limit 50
+  loop
+    req := net.http_delete(
+      url := rtrim(base, '/') || '/storage/v1/object/academy-private/' || c.path,
+      headers := jsonb_build_object('Authorization', 'Bearer ' || key, 'apikey', key));
+    insert into private.academy_purges (path, request_id) values (c.path, req);
+    update linked_ratings set id_proof_path = null, id_purged_at = now() where id = c.id;
     sent := sent + 1;
   end loop;
   return jsonb_build_object('due', due, 'sent', sent,
@@ -5642,7 +5681,7 @@ begin
                                      'ac-refund-started', 'ac-refund-result', 'ac-payout-account', 'ac-payout-build',
                                      'ac-payout-claim', 'ac-payout-sent', 'ac-payout-result', 'ac-tick-reminders',
                                      'ac-tick-pending', 'ac-tick-open', 'ac-tick-audit', 'ac-tick-due',
-                                     'ac-tick-goals', 'ac-tick-purge']) then
+                                     'ac-tick-goals', 'ac-tick-purge', 'ac-tick-links']) then
     raise exception 'that request is for something else' using errcode = '28000';
   end if;
   case k
@@ -5694,6 +5733,8 @@ begin
       return private.ac_tick_purge(body);
     when 'ac-tick-goals' then
       return private.ac_tick_goals(body);
+    when 'ac-tick-links' then
+      return private.ac_tick_links(body);
   end case;
 end $$;
 
@@ -5750,3 +5791,298 @@ grant execute on function public.academy_verify_link(uuid, boolean, text) to aut
 -- The first admin can't be granted through academy_set_staff (nobody is an admin
 -- yet). The founder adds them once, by hand, in the SQL editor:
 --   insert into public.academy_staff (user_id, role) values ('<their profile id>', 'admin');
+
+-- =============================================================================
+-- Week 9 (audit, 2026-12-14): the gaps found before launch.
+--   - the daily refresh of verified Lichess and Chess.com links (spec §5)
+--   - players' FIDE identity proof (spec §3.4 step 3, decision 6)
+--   - the emails nothing sent: cancellations, no-shows, disputes, a slot lost
+--     after payment, coach and FIDE decisions, failed payouts
+--   - support: lesson search, coach cancellation counts
+--   - finance: our side of the reconciliation with Paystack
+-- =============================================================================
+
+-- ac-tick-links: verified Lichess and Chess.com links not read for 20 hours,
+-- a few at a time (the API reads them one by one, spec §3.4). {limit}
+create or replace function private.ac_tick_links(body jsonb)
+returns jsonb language sql security definer set search_path = public, extensions as $$
+  select jsonb_build_object('links', coalesce(jsonb_agg(jsonb_build_object(
+           'id', l.id, 'system', l.system, 'external_id', l.external_id)), '[]'::jsonb))
+    from (select id, system, external_id from linked_ratings
+           where status = 'verified' and system in ('lichess', 'chesscom')
+             and (fetched_at is null or fetched_at < now() - interval '20 hours')
+           order by fetched_at nulls first
+           limit least(greatest(coalesce((body ->> 'limit')::int, 8), 1), 50)) l
+$$;
+revoke all on function private.ac_tick_links(jsonb) from public, anon, authenticated;
+
+-- A player sends the ID document for their FIDE claim. The file is already in
+-- the private bucket under <their id>/id/ (uploaded with their own token).
+create or replace function public.academy_link_id_proof(p_link uuid, p_path text)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me uuid := auth.uid();
+  l  public.linked_ratings;
+begin
+  perform private.throttle('ac-link-proof:' || coalesce(me::text, ''), 10, 86400);
+  select * into l from linked_ratings where id = p_link and profile_id = me for update;
+  if l.id is null then
+    perform private.ac_fail(404, 'not_found', 'No such linked rating.');
+  end if;
+  if l.system <> 'fide' or l.status <> 'claimed' then
+    perform private.ac_fail(409, 'not_in_review', 'Only a FIDE ID waiting for review needs an ID document.');
+  end if;
+  if p_path is null or p_path !~ ('^' || me::text || '/id/[A-Za-z0-9._-]{1,120}$')
+     or not private.ac_upload_exists(p_path) then
+    perform private.ac_fail(400, 'invalid_upload', 'Upload the ID document again.');
+  end if;
+  update linked_ratings set id_proof_path = p_path, id_proof_at = now(), id_decided_at = null, id_purged_at = null
+   where id = l.id returning * into l;
+  return jsonb_build_object('id', l.id, 'status', l.status, 'id_proof_sent', true, 'id_proof_at', l.id_proof_at);
+end $$;
+revoke all on function public.academy_link_id_proof(uuid, text) from public, anon;
+grant execute on function public.academy_link_id_proof(uuid, text) to authenticated;
+
+-- -----------------------------------------------------------------------------
+-- Emails (template names: core/mail.py, kind with '-' read as '_')
+-- -----------------------------------------------------------------------------
+create or replace function private.ac_name(p uuid)
+returns text language sql stable security definer set search_path = public as $$
+  select coalesce(display_name, username) from profiles where id = p
+$$;
+revoke all on function private.ac_name(uuid) from public, anon, authenticated;
+
+create or replace function private.ac_tz(p uuid)
+returns text language sql stable security definer set search_path = public as $$
+  select timezone from academy_members where profile_id = p
+$$;
+revoke all on function private.ac_tz(uuid) from public, anon, authenticated;
+
+-- Lessons: cancelled, a no-show reported, disputed, a dispute decided.
+create or replace function private.ac_lesson_mail()
+returns trigger language plpgsql security definer set search_path = public, extensions as $$
+declare
+  base jsonb := jsonb_build_object('starts_at', lower(new.during), 'minutes', new.minutes, 'kind', new.kind,
+                                   'price_minor', new.price_minor, 'currency', new.currency, 'lesson', new.id);
+  in_time boolean := new.cancelled_at is not null and lower(new.during) >= new.cancelled_at + interval '24 hours';
+begin
+  if new.status is distinct from old.status and old.status = 'booked' then
+    if new.status = 'cancelled_coach' then
+      insert into private.mail_outbox (kind, to_user, data) values
+        ('academy-cancelled', new.student_id, base || jsonb_build_object('by', 'coach', 'role', 'student', 'refund', 'credit',
+          'with', private.ac_name(new.coach_id), 'timezone', private.ac_tz(new.student_id))),
+        ('academy-cancelled', new.coach_id, base || jsonb_build_object('by', 'coach', 'role', 'coach', 'refund', 'credit',
+          'with', private.ac_name(new.student_id), 'timezone', private.ac_tz(new.coach_id)));
+    elsif new.status = 'cancelled_student' then
+      insert into private.mail_outbox (kind, to_user, data) values
+        ('academy-cancelled', new.student_id, base || jsonb_build_object('by', 'student', 'role', 'student',
+          'refund', case when in_time then 'credit' else 'none' end,
+          'with', private.ac_name(new.coach_id), 'timezone', private.ac_tz(new.student_id))),
+        ('academy-cancelled', new.coach_id, base || jsonb_build_object('by', 'student', 'role', 'coach',
+          'refund', case when in_time then 'credit' else 'none' end,
+          'with', private.ac_name(new.student_id), 'timezone', private.ac_tz(new.coach_id)));
+    end if;
+  end if;
+  if new.status is distinct from old.status and new.status in ('no_show_coach', 'no_show_student') then
+    -- To the side said not to have come: they have 24 hours to dispute it.
+    insert into private.mail_outbox (kind, to_user, data)
+    select 'academy-noshow', who, base || jsonb_build_object('role', case when who = new.coach_id then 'coach' else 'student' end,
+             'with', private.ac_name(case when who = new.coach_id then new.student_id else new.coach_id end),
+             'timezone', private.ac_tz(who))
+      from (select case when new.status = 'no_show_coach' then new.coach_id else new.student_id end as who) w;
+  end if;
+  if new.status is distinct from old.status and new.status = 'disputed' then
+    insert into private.mail_outbox (kind, to_user, data)
+    select 'academy-dispute', who, base || jsonb_build_object('stage', 'raised',
+             'role', case when who = new.coach_id then 'coach' else 'student' end,
+             'with', private.ac_name(case when who = new.coach_id then new.student_id else new.coach_id end),
+             'timezone', private.ac_tz(who))
+      from unnest(array[new.coach_id, new.student_id]) who;
+  end if;
+  if new.dispute_outcome is not null and old.dispute_outcome is null then
+    insert into private.mail_outbox (kind, to_user, data)
+    select 'academy-dispute', who, base || jsonb_build_object('stage', 'decided', 'outcome', new.dispute_outcome,
+             'role', case when who = new.coach_id then 'coach' else 'student' end,
+             'with', private.ac_name(case when who = new.coach_id then new.student_id else new.coach_id end),
+             'timezone', private.ac_tz(who))
+      from unnest(array[new.coach_id, new.student_id]) who;
+  end if;
+  return null;
+end $$;
+revoke all on function private.ac_lesson_mail() from public, anon, authenticated;
+drop trigger if exists lessons_mail on public.lessons;
+create trigger lessons_mail after update of status, dispute_outcome on public.lessons
+  for each row execute function private.ac_lesson_mail();
+
+-- A payment that arrived after its slot was let go: the money is credit.
+create or replace function private.ac_payment_mail()
+returns trigger language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if new.outcome = 'slot_lost_credited' and old.outcome is distinct from new.outcome then
+    insert into private.mail_outbox (kind, to_user, data)
+    values ('academy-slot-lost', new.payer_id, jsonb_build_object('amount_minor', new.charge_minor,
+            'currency', new.currency, 'reference', new.reference));
+  end if;
+  return null;
+end $$;
+revoke all on function private.ac_payment_mail() from public, anon, authenticated;
+drop trigger if exists payments_mail on public.payments;
+create trigger payments_mail after update of outcome on public.payments
+  for each row execute function private.ac_payment_mail();
+
+-- Coach applications: each decision the coach has to hear about.
+create or replace function private.ac_coach_mail()
+returns trigger language plpgsql security definer set search_path = public, extensions as $$
+declare
+  ev text;
+begin
+  if new.status is distinct from old.status and new.status = 'listed'
+     and not (old.status = 'paused' and old.paused_by = 'coach') then
+    ev := 'listed';
+  elsif new.status is distinct from old.status and new.status = 'paused' and new.paused_by is distinct from 'coach' then
+    ev := 'paused';
+  elsif new.status is distinct from old.status and new.status = 'removed' then
+    ev := 'removed';
+  elsif new.id_check = 'failed' and old.id_check is distinct from 'failed' then
+    ev := 'id_failed';
+  elsif new.sample_check = 'rejected' and old.sample_check is distinct from 'rejected' then
+    ev := 'sample_failed';
+  elsif new.status = 'sample_review' and old.status is distinct from 'sample_review' then
+    ev := 'id_passed';
+  end if;
+  if ev is not null then
+    insert into private.mail_outbox (kind, to_user, data)
+    values ('academy-coach', new.profile_id, jsonb_build_object('event', ev, 'note', new.review_note,
+            'sample_ok', new.sample_check = 'approved'));
+  end if;
+  return null;
+end $$;
+revoke all on function private.ac_coach_mail() from public, anon, authenticated;
+drop trigger if exists coaches_mail on public.coaches;
+create trigger coaches_mail after update of status, id_check, sample_check on public.coaches
+  for each row execute function private.ac_coach_mail();
+
+-- A FIDE claim decided by a reviewer.
+create or replace function private.ac_link_mail()
+returns trigger language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if new.system = 'fide' and old.status = 'claimed' and new.status in ('verified', 'rejected') then
+    insert into private.mail_outbox (kind, to_user, data)
+    values ('academy-fide', new.profile_id, jsonb_build_object('ok', new.status = 'verified',
+            'fide_id', new.external_id, 'note', new.note));
+  end if;
+  return null;
+end $$;
+revoke all on function private.ac_link_mail() from public, anon, authenticated;
+drop trigger if exists linked_ratings_mail on public.linked_ratings;
+create trigger linked_ratings_mail after update of status on public.linked_ratings
+  for each row execute function private.ac_link_mail();
+
+-- A payout the bank refused or reversed: the money is back in the balance.
+create or replace function private.ac_payout_mail()
+returns trigger language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if new.status in ('failed', 'reversed') and old.status is distinct from new.status then
+    insert into private.mail_outbox (kind, to_user, data)
+    values ('academy-payout', new.coach_id, jsonb_build_object('amount_minor', new.amount_minor,
+            'currency', new.currency, 'reference', new.reference, 'status', new.status, 'failure', new.failure));
+  end if;
+  return null;
+end $$;
+revoke all on function private.ac_payout_mail() from public, anon, authenticated;
+drop trigger if exists payouts_mail on public.payouts;
+create trigger payouts_mail after update of status on public.payouts
+  for each row execute function private.ac_payout_mail();
+
+-- -----------------------------------------------------------------------------
+-- Support: find any lesson; coaches who cancel
+-- -----------------------------------------------------------------------------
+-- p_q: a username (coach or student), or a lesson id. p_status: one status.
+create or replace function public.academy_lesson_search(p_q text default null, p_status text default null,
+                                                        p_limit int default 50)
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+declare
+  q text := nullif(lower(btrim(coalesce(p_q, ''))), '');
+begin
+  if not exists (select 1 from academy_staff where user_id = auth.uid() and role in ('support', 'admin')) then
+    perform private.ac_fail(403, 'staff_only', 'Only academy support can see this.');
+  end if;
+  q := ltrim(q, '@');
+  return coalesce((select jsonb_agg(x order by (x ->> 'starts_at') desc) from (
+    select jsonb_build_object(
+      'id', l.id, 'status', l.status, 'kind', l.kind, 'starts_at', lower(l.during), 'minutes', l.minutes,
+      'price_minor', l.price_minor, 'currency', l.currency, 'escrow_minor', private.ac_escrow(l.id, l.currency),
+      'dispute_reason', l.dispute_reason, 'dispute_outcome', l.dispute_outcome, 'cancelled_at', l.cancelled_at,
+      'coach', jsonb_build_object('id', c.id, 'username', c.username, 'display_name', c.display_name),
+      'student', jsonb_build_object('id', s.id, 'username', s.username, 'display_name', s.display_name),
+      'review', (select jsonb_build_object('rating', r.rating, 'text', r.text, 'hidden', r.hidden_by is not null,
+                                           'hidden_reason', r.hidden_reason)
+                   from lesson_reviews r where r.lesson_id = l.id),
+      'coach_cancellations_30d', (select count(*) from lessons z where z.coach_id = l.coach_id
+                                    and z.status = 'cancelled_coach' and z.cancelled_at > now() - interval '30 days')) as x
+      from lessons l
+      join profiles c on c.id = l.coach_id
+      join profiles s on s.id = l.student_id
+     where private.academy_is('support', l.country)
+       and (p_status is null or l.status::text = p_status)
+       and (q is null or l.id::text = q or lower(c.username) = q or lower(s.username) = q)
+     order by lower(l.during) desc
+     limit least(greatest(coalesce(p_limit, 50), 1), 200)) t), '[]'::jsonb);
+end $$;
+revoke all on function public.academy_lesson_search(text, text, int) from public, anon;
+grant execute on function public.academy_lesson_search(text, text, int) to authenticated;
+
+-- Coaches with cancellations or no-shows in the last 30 days, most first.
+create or replace function public.academy_coach_cancellations()
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not exists (select 1 from academy_staff where user_id = auth.uid() and role in ('support', 'admin')) then
+    perform private.ac_fail(403, 'staff_only', 'Only academy support can see this.');
+  end if;
+  return coalesce((select jsonb_agg(x order by (x ->> 'cancelled')::int desc, (x ->> 'no_shows')::int desc) from (
+    select jsonb_build_object('coach', jsonb_build_object('id', p.id, 'username', p.username,
+                                                          'display_name', p.display_name),
+             'status', co.status,
+             'cancelled', count(*) filter (where l.status = 'cancelled_coach'),
+             'no_shows', count(*) filter (where l.status = 'no_show_coach')) as x
+      from lessons l
+      join coaches co on co.profile_id = l.coach_id
+      join profiles p on p.id = l.coach_id
+     where private.academy_is('support', l.country)
+       and ((l.status = 'cancelled_coach' and l.cancelled_at > now() - interval '30 days')
+            or (l.status = 'no_show_coach' and upper(l.during) > now() - interval '30 days'))
+     group by p.id, p.username, p.display_name, co.status) t), '[]'::jsonb);
+end $$;
+revoke all on function public.academy_coach_cancellations() from public, anon;
+grant execute on function public.academy_coach_cancellations() to authenticated;
+
+-- -----------------------------------------------------------------------------
+-- Finance: our side of the reconciliation (spec §7). The API lists Paystack's
+-- successful transactions and transfers for the same days and compares.
+-- -----------------------------------------------------------------------------
+create or replace function public.academy_reconcile_rows(p_country text, p_from date, p_to date)
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not private.academy_is('finance', p_country) then
+    perform private.ac_fail(403, 'staff_only', 'Only academy finance can see this.');
+  end if;
+  if p_to < p_from or p_to - p_from > 31 then
+    perform private.ac_fail(400, 'invalid_range', 'Choose up to 31 days.');
+  end if;
+  return jsonb_build_object(
+    'payments', coalesce((select jsonb_agg(jsonb_build_object('reference', p.reference, 'status', p.status,
+                   'charge_minor', p.charge_minor, 'currency', p.currency, 'fee_minor', p.provider_fee_minor,
+                   'paid_at', p.paid_at, 'mode', p.mode) order by p.paid_at)
+                 from payments p
+                where p.provider = 'paystack' and p.country = p_country and p.charge_minor > 0
+                  and coalesce(p.paid_at, p.created_at) >= p_from
+                  and coalesce(p.paid_at, p.created_at) < p_to + 1), '[]'::jsonb),
+    'payouts', coalesce((select jsonb_agg(jsonb_build_object('reference', o.reference, 'status', o.status,
+                   'amount_minor', o.amount_minor, 'currency', o.currency, 'fee_minor', o.fee_minor,
+                   'created_at', o.created_at) order by o.created_at)
+                 from payouts o join academy_members m on m.profile_id = o.coach_id
+                where m.country = p_country and o.status <> 'cancelled'
+                  and o.created_at >= p_from and o.created_at < p_to + 1), '[]'::jsonb));
+end $$;
+revoke all on function public.academy_reconcile_rows(text, date, date) from public, anon;
+grant execute on function public.academy_reconcile_rows(text, date, date) to authenticated;
