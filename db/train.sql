@@ -103,20 +103,39 @@ create table if not exists public.train_shops (
   check (country <> '*' or not on_sale)
 );
 insert into public.train_shops (country, currency) values ('NG', 'NGN'), ('*', 'USD') on conflict do nothing;
+-- Who takes the money there. None: the prices are only shown.
+alter table public.train_shops add column if not exists provider text check (provider in ('paystack', 'fapshi'));
+-- Off: people there see the default shop's prices instead of their own.
+alter table public.train_shops add column if not exists shown boolean not null default true;
+-- The shop for every country without one of its own. Exactly one.
+alter table public.train_shops add column if not exists is_default boolean not null default false;
+create unique index if not exists train_shops_default on public.train_shops (is_default) where is_default;
+update public.train_shops set provider = 'paystack' where country = 'NG' and provider is null;
+insert into public.train_shops (country, currency, provider) values ('CM', 'XAF', 'fapshi') on conflict do nothing;
+-- Until Nigeria opens, CFA is the default. The console can change it.
+update public.train_shops set is_default = true
+ where country = 'CM' and not exists (select 1 from public.train_shops where is_default);
 
 create table if not exists public.train_prices (
   country       text not null references public.train_shops(country),
   bundle        text not null references public.train_bundles(key),
   days          int not null check (days in (30, 365)),
+  -- In hundredths, whatever the currency: 100000 is 1,000 FCFA. One rule for
+  -- naira, dollars and francs; Fapshi's client turns it into whole francs.
   amount_minor  bigint not null check (amount_minor > 0),
   primary key (country, bundle, days)
 );
-insert into public.train_prices (country, bundle, days, amount_minor) values
+-- Starting prices only. The console changes them, so applying this file again
+-- never puts them back (nor a price the console removed).
+insert into public.train_prices (country, bundle, days, amount_minor)
+select v.* from (values
   ('NG', 'attack', 30, 150000), ('NG', 'defence', 30, 150000), ('NG', 'depth', 30, 150000),
   ('NG', 'all', 30, 250000), ('NG', 'all', 365, 2000000),
   ('*', 'attack', 30, 500), ('*', 'defence', 30, 500), ('*', 'depth', 30, 500),
-  ('*', 'all', 30, 1000), ('*', 'all', 365, 7200)
-on conflict (country, bundle, days) do update set amount_minor = excluded.amount_minor;
+  ('*', 'all', 30, 1000), ('*', 'all', 365, 7200),
+  ('CM', 'attack', 30, 100000), ('CM', 'defence', 30, 100000), ('CM', 'depth', 30, 100000),
+  ('CM', 'all', 30, 200000), ('CM', 'all', 365, 1500000)) v(country, bundle, days, amount_minor)
+ where not exists (select 1 from public.train_prices p where p.country = v.country);
 
 create table if not exists public.train_orders (
   payment_id  uuid primary key references public.payments(id),
@@ -360,7 +379,7 @@ returns jsonb language sql stable security definer set search_path = public, ext
                         'granted_by', (select username from profiles where id = g.granted_by),
                         'revoked_by', (select username from profiles where id = g.revoked_by),
                         'paid', (select jsonb_build_object('reference', p.reference, 'amount_minor', p.charge_minor,
-                                          'currency', p.currency, 'days', o.days, 'mode', p.mode,
+                                          'currency', p.currency, 'days', o.days, 'mode', p.mode, 'provider', p.provider,
                                           'refund', (select f.status from private.academy_refunds f where f.payment_id = p.id
                                                       order by f.created_at desc limit 1))
                                    from train_orders o join payments p on p.id = o.payment_id where o.grant_id = g.id))
@@ -382,12 +401,17 @@ begin
     'bundles', (select jsonb_agg(jsonb_build_object('key', key, 'name', name, 'line', line, 'rooms', rooms) order by position)
                   from train_bundles where active),
     'shops', (select jsonb_agg(jsonb_build_object('country', h.country, 'currency', h.currency, 'on_sale', h.on_sale,
+                       'provider', h.provider, 'shown', h.shown, 'is_default', h.is_default,
+                       'prices', (select coalesce(jsonb_agg(jsonb_build_object('bundle', t.bundle, 'days', t.days,
+                                                                               'amount_minor', t.amount_minor)), '[]'::jsonb)
+                                    from train_prices t where t.country = h.country),
                        'sold', (select count(*) from train_orders o join payments p on p.id = o.payment_id
                                  where p.country = h.country and p.mode = 'live' and p.status = 'success'),
                        'taken_minor', (select coalesce(sum(p.charge_minor - p.refunded_minor), 0) from train_orders o
                                          join payments p on p.id = o.payment_id
-                                        where p.country = h.country and p.mode = 'live' and p.paid_at is not null)))
-                from train_shops h where h.country <> '*'),
+                                        where p.country = h.country and p.mode = 'live' and p.paid_at is not null))
+                       order by h.country = '*', h.country)
+                from train_shops h),
     -- Searching: by username or name from two letters, by email only in full
     -- up to the @, so a console search can't be used to browse addresses.
     'found', case when char_length(term) < 2 then '[]'::jsonb else coalesce((
@@ -474,16 +498,20 @@ end $$;
 -- Buying a bundle: a pass that ends by itself, never a subscription
 -- -----------------------------------------------------------------------------
 -- The price where someone is. Staff may look at any country's.
-create or replace function public.train_shop(p_country text default null)
+drop function if exists public.train_shop(text);
+create or replace function public.train_shop(p_country text default null, p_exact boolean default false)
 returns jsonb language sql stable security definer set search_path = public, extensions as $$
-  select jsonb_build_object('country', h.country, 'currency', h.currency, 'on_sale', h.on_sale,
+  select jsonb_build_object('country', h.country, 'currency', h.currency, 'on_sale', h.on_sale, 'provider', h.provider,
     'staff', auth.uid() is not null and private.academy_is('support'),
-    'prices', (select jsonb_agg(jsonb_build_object('bundle', t.bundle, 'days', t.days, 'amount_minor', t.amount_minor)
-                                order by b.position, t.days)
+    'prices', (select coalesce(jsonb_agg(jsonb_build_object('bundle', t.bundle, 'days', t.days, 'amount_minor', t.amount_minor)
+                                order by b.position, t.days), '[]'::jsonb)
                  from train_prices t join train_bundles b on b.key = t.bundle where t.country = h.country and b.active))
     from train_shops h
-   where h.country = p_country or h.country = '*'
-   order by h.country = '*' limit 1
+   where h.is_default
+      or (h.country = p_country
+          -- Staff may look at any shop by name, shown or not.
+          and ((h.shown and h.country <> '*') or (p_exact and auth.uid() is not null and private.academy_is('support'))))
+   order by h.country is not distinct from p_country desc limit 1
 $$;
 
 -- A payment to start. Before a shop is on sale only staff get this far, to try
@@ -499,7 +527,7 @@ begin
   if me is null or not exists (select 1 from profiles where id = me and kind = 'account') then
     perform private.ac_fail(401, 'sign_in', 'Sign in to buy a bundle.');
   end if;
-  select * into shop from train_shops where country = p_country and country <> '*';
+  select * into shop from train_shops where country = p_country and provider is not null;
   if shop.country is null then
     perform private.ac_fail(409, 'not_in_your_country', 'Bundles can''t be bought in your country yet.');
   end if;
@@ -522,18 +550,19 @@ begin
     perform private.ac_fail(429, 'rate_limited', 'That''s a lot of tries. Wait an hour, or write to us.');
   end if;
   insert into payments (reference, provider, country, payer_id, amount_minor, currency, charge_minor, purpose)
-  values ('OCH-' || upper(encode(extensions.gen_random_bytes(8), 'hex')), 'paystack', shop.country, me, price, shop.currency,
+  values ('OCH-' || upper(encode(extensions.gen_random_bytes(8), 'hex')), shop.provider, shop.country, me, price, shop.currency,
           price, 'bundle')
   returning * into p;
   insert into train_orders (payment_id, user_id, bundle, days) values (p.id, me, p_bundle, p_days);
   return jsonb_build_object('reference', p.reference, 'charge_minor', p.charge_minor, 'currency', p.currency,
-                            'bundle', p_bundle, 'payer_id', me, 'email', (select email from auth.users where id = me));
+                            'provider', p.provider, 'bundle', p_bundle, 'name', (select name from train_bundles where key = p_bundle),
+                            'days', p_days, 'payer_id', me, 'email', (select email from auth.users where id = me));
 end $$;
 
 -- An order as its buyer sees it: the page they come back to asks for this.
 create or replace function public.train_payment(p_reference text)
 returns jsonb language sql stable security definer set search_path = public, extensions as $$
-  select jsonb_build_object('reference', p.reference, 'status', p.status, 'amount_minor', p.charge_minor,
+  select jsonb_build_object('reference', p.reference, 'status', p.status, 'provider', p.provider, 'amount_minor', p.charge_minor,
                             'currency', p.currency, 'bundle', o.bundle, 'name', b.name, 'days', o.days, 'ends_at', g.ends_at)
     from payments p join train_orders o on o.payment_id = p.id join train_bundles b on b.key = o.bundle
     left join train_grants g on g.id = o.grant_id
@@ -609,7 +638,81 @@ begin
   elsif r.status <> 'pending' then
     perform private.ac_fail(409, 'already_refunded', 'That refund is already on its way.');
   end if;
-  return jsonb_build_object('refund_id', r.id, 'reference', p.reference, 'amount_minor', r.amount_minor, 'user_id', g.user_id);
+  return jsonb_build_object('refund_id', r.id, 'reference', p.reference, 'amount_minor', r.amount_minor, 'user_id', g.user_id,
+                            'provider', p.provider);
+end $$;
+
+-- Fapshi has no refunds: a person sends the money back, then says so here.
+create or replace function public.train_admin_refund_sent(p_grant uuid)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  who  uuid;
+  p    public.payments;
+  r    private.academy_refunds;
+begin
+  perform private.train_staff(true);
+  select q.* into p from payments q join train_orders o on o.payment_id = q.id where o.grant_id = p_grant for update of q;
+  select * into r from private.academy_refunds where payment_id = p.id and status = 'pending';
+  if r.id is null or p.provider <> 'fapshi' then
+    perform private.ac_fail(409, 'nothing_to_send', 'There is no refund waiting to be sent by hand.');
+  end if;
+  perform private.ac_refund_result(jsonb_build_object('refund_id', r.id, 'status', 'processed'));
+  perform private.ac_audit('train.refund_sent', 'train_grant', p_grant::text, null,
+                           jsonb_build_object('reference', p.reference, 'amount_minor', r.amount_minor));
+  select user_id into who from train_grants where id = p_grant;
+  return public.train_admin_customer(who);
+end $$;
+
+-- A shop's prices, whether its own country sees them, and whether everyone
+-- without a shop does. Null leaves a thing as it is. `p_prices` is the whole
+-- list ([{bundle, days, amount_minor}]): what isn't in it is no longer sold.
+create or replace function public.train_admin_pricing(p_country text, p_prices jsonb default null,
+                                                      p_shown boolean default null, p_default boolean default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  old  public.train_shops;
+  was  jsonb;
+  bad  text;
+begin
+  perform private.train_staff(true);
+  perform pg_advisory_xact_lock(hashtextextended('train-shops', 0));
+  select * into old from train_shops where country = p_country for update;
+  if old.country is null then
+    perform private.ac_fail(404, 'no_such_shop', 'There is no shop there.');
+  end if;
+  if p_prices is not null then
+    if jsonb_typeof(p_prices) <> 'array' or jsonb_array_length(p_prices) = 0 then
+      perform private.ac_fail(400, 'no_prices', 'Keep at least one price.');
+    end if;
+    select x ->> 'bundle' into bad from jsonb_array_elements(p_prices) x
+     where not exists (select 1 from train_bundles b where b.key = x ->> 'bundle')
+        or coalesce((x ->> 'days')::int, 0) not in (30, 365)
+        -- Whole units, and Fapshi takes nothing under 100 francs.
+        or coalesce((x ->> 'amount_minor')::bigint, 0) not between (case when old.provider = 'fapshi' then 10000 else 100 end) and 1000000000
+        or (x ->> 'amount_minor')::bigint % 100 <> 0
+     limit 1;
+    if found then
+      perform private.ac_fail(400, 'bad_price', 'Prices are whole amounts' ||
+        case when old.provider = 'fapshi' then ', 100 FCFA or more.' else ', 1 or more.' end);
+    end if;
+    select jsonb_agg(jsonb_build_object('bundle', bundle, 'days', days, 'amount_minor', amount_minor) order by bundle, days)
+      into was from train_prices where country = p_country;
+    delete from train_prices where country = p_country;
+    insert into train_prices (country, bundle, days, amount_minor)
+    select p_country, x ->> 'bundle', (x ->> 'days')::int, (x ->> 'amount_minor')::bigint from jsonb_array_elements(p_prices) x;
+    perform private.ac_audit('train.prices', 'train_shop', p_country, was, p_prices);
+  end if;
+  if p_default and not old.is_default then
+    update train_shops set is_default = false where is_default;
+    update train_shops set is_default = true where country = p_country;
+    perform private.ac_audit('train.default_shop', 'train_shop', p_country, null, '{"is_default": true}'::jsonb);
+  end if;
+  if p_shown is not null and p_shown <> old.shown then
+    update train_shops set shown = p_shown where country = p_country;
+    perform private.ac_audit('train.shop_shown', 'train_shop', p_country, jsonb_build_object('shown', old.shown),
+                             jsonb_build_object('shown', p_shown));
+  end if;
+  return public.train_admin();
 end $$;
 
 create or replace function public.train_admin_shop(p_country text, p_on boolean)
@@ -618,7 +721,7 @@ declare
   old public.train_shops;
 begin
   perform private.train_staff(true);
-  select * into old from train_shops where country = p_country and country <> '*' for update;
+  select * into old from train_shops where country = p_country and provider is not null for update;
   if old.country is null or p_on is null then
     perform private.ac_fail(404, 'no_such_shop', 'Bundles can''t be sold there yet.');
   end if;
@@ -642,9 +745,11 @@ begin
     execute format('revoke all on function %s from public, anon, authenticated', f.sig);
   end loop;
 end $$;
-grant execute on function public.train_home(date), public.train_level(text, int), public.train_shop(text) to anon, authenticated;
+grant execute on function public.train_home(date), public.train_level(text, int), public.train_shop(text, boolean) to anon, authenticated;
 grant execute on function public.train_finish(text, int, jsonb, date), public.train_admin(text),
                           public.train_admin_customer(uuid),
                           public.train_admin_grant(uuid, text, int, boolean, text),
                           public.train_admin_revoke(uuid), public.train_buy(text, int, text), public.train_payment(text),
-                          public.train_admin_refund(uuid), public.train_admin_shop(text, boolean) to authenticated;
+                          public.train_admin_refund(uuid), public.train_admin_refund_sent(uuid),
+                          public.train_admin_shop(text, boolean),
+                          public.train_admin_pricing(text, jsonb, boolean, boolean) to authenticated;

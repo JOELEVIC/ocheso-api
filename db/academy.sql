@@ -2706,7 +2706,9 @@ declare
   booked boolean := false;
 begin
   select * into p from payments where reference = body ->> 'reference' for update;
-  if p.id is null or p.provider <> 'paystack' then
+  -- Only the provider the payment was started with can settle it.
+  if p.id is null or p.provider not in ('paystack', 'fapshi')
+     or p.provider <> coalesce(body ->> 'provider', 'paystack') then
     perform private.ac_fail(404, 'not_found', 'No such payment.');
   end if;
   if p.status = 'success' then
@@ -3701,14 +3703,25 @@ declare
   n int;
 begin
   update payments set status = 'abandoned'
-   where status = 'initialized' and provider = 'paystack' and created_at < now() - interval '60 minutes';
+   where status = 'initialized'
+     and created_at < now() - case provider when 'fapshi' then interval '25 hours' else interval '60 minutes' end;
   get diagnostics n = row_count;
   return jsonb_build_object('abandoned', n, 'verify', coalesce((
     select jsonb_agg(reference) from (
       select reference from payments
        where status = 'initialized' and provider = 'paystack'
          and created_at between now() - interval '60 minutes' and now() - interval '2 minutes'
-       order by created_at limit 50) x), '[]'::jsonb));
+       order by created_at limit 50) x), '[]'::jsonb), 'fapshi', coalesce((
+    -- A Fapshi link can be paid for 24 hours and its webhook is sent only once,
+    -- so these are asked about until Fapshi itself says expired: often in the
+    -- first hour, then about once an hour.
+    select jsonb_agg(reference) from (
+      select reference from payments
+       -- `failed` too: after a failed try, the same link can still be paid.
+       where status in ('initialized', 'failed') and provider = 'fapshi'
+         and created_at between now() - interval '25 hours' and now() - interval '2 minutes'
+         and (created_at > now() - interval '60 minutes' or extract(minute from now()) < 6)
+       order by created_at desc limit 50) x), '[]'::jsonb));
 end $$;
 
 -- What the API should chase: refunds never sent or not confirmed, payouts
@@ -3720,7 +3733,8 @@ returns jsonb language sql stable security definer set search_path = public, ext
     'refunds_to_send', coalesce((select jsonb_agg(jsonb_build_object('refund_id', r.id, 'reference', p.reference,
                                                                      'amount_minor', r.amount_minor))
                                    from private.academy_refunds r join payments p on p.id = r.payment_id
-                                  where r.status = 'pending' and r.created_at < now() - interval '2 minutes'), '[]'::jsonb),
+                                  where r.status = 'pending' and p.provider = 'paystack'
+                                    and r.created_at < now() - interval '2 minutes'), '[]'::jsonb),
     'refunds_to_check', coalesce((select jsonb_agg(jsonb_build_object('refund_id', id,
                                                                       'provider_refund_id', provider_refund_id))
                                     from private.academy_refunds
@@ -5567,6 +5581,10 @@ alter table public.payments add column if not exists mode text check (mode in ('
 -- One payments table, so one settler, one webhook and one reconciliation.
 alter table public.payments add column if not exists purpose text not null default 'lesson'
   check (purpose in ('lesson', 'bundle'));
+-- Fapshi: MTN MoMo and Orange Money in Cameroon (Train bundles only).
+alter table public.payments drop constraint if exists payments_provider_check;
+alter table public.payments add constraint payments_provider_check
+  check (provider in ('paystack', 'fapshi', 'credit'));
 alter table public.payments drop constraint if exists payments_outcome_check;
 alter table public.payments add constraint payments_outcome_check
   check (outcome in ('booked', 'slot_lost_credited', 'bundle'));

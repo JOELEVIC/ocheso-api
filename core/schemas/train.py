@@ -42,6 +42,17 @@ class BuyIn(BaseModel):
     country: Optional[Country] = None
 
 
-class ShopIn(BaseModel):
+class PriceIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    on: bool
+    bundle: str = Field(min_length=3, max_length=31)
+    days: Literal[30, 365]
+    amount_minor: int = Field(ge=100, le=1_000_000_000)
+
+
+class ShopIn(BaseModel):
+    """What to change about a shop; anything left out stays."""
+    model_config = ConfigDict(extra="forbid")
+    on: Optional[bool] = None
+    prices: Optional[list[PriceIn]] = Field(default=None, min_length=1, max_length=20)
+    shown: Optional[bool] = None
+    default: Optional[Literal[True]] = None

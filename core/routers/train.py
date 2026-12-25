@@ -17,9 +17,10 @@ from typing import Annotated, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Path, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from postgrest import APIError
 
-from academy import money, paystack
+from academy import fapshi, money, paystack
 from config import settings
 from db import CallerDb, Refusal, UserDb
 from schemas.train import BuyIn, FinishIn, GrantIn, ShopIn
@@ -51,47 +52,56 @@ def finish(room: Room, level: Level, body: FinishIn, db: UserDb):
 
 
 # -----------------------------------------------------------------------------
-# Buying a bundle. The price and the country's switch are the database's; the
-# payment itself goes through the academy's Paystack code (academy/money.py).
+# Buying a bundle. The database says which shop a country sees, its prices, who
+# takes the money there (Paystack or Fapshi) and whether it is on sale.
 # -----------------------------------------------------------------------------
+def _modes() -> dict:
+    return {"paystack": settings.paystack_mode, "fapshi": settings.fapshi_mode}
+
+
 def _shop(db, request: Request, asked: Optional[str]) -> dict:
     """The shop where the visitor is, as Vercel's edge places them (it sets
     this header itself, over anything a client sends). Staff may ask for another."""
     here = (request.headers.get("x-vercel-ip-country") or "").upper() or None
     shop = db.rpc("train_shop", {"p_country": here}).execute().data
     if asked and asked != shop["country"] and shop["staff"]:
-        shop = db.rpc("train_shop", {"p_country": asked}).execute().data
-    # A test key takes pretend cards, so with one only staff can buy.
-    mode = settings.paystack_mode
-    return {**shop, "can_buy": shop["country"] != "*" and mode != "off"
-            and (shop["staff"] or (shop["on_sale"] and mode == "live")),
+        shop = db.rpc("train_shop", {"p_country": asked, "p_exact": True}).execute().data
+    # A test key takes pretend money, so with one only staff can buy.
+    mode = _modes().get(shop["provider"], "off")
+    return {**shop, "can_buy": mode != "off" and (shop["staff"] or (shop["on_sale"] and mode == "live")),
             **({"mode": mode} if shop["staff"] else {})}
 
 
 @router.get("/shop", summary="What bundles cost where you are, and whether they can be bought")
-def shop(request: Request, db: CallerDb, country: Annotated[Optional[str], Query(pattern="^[A-Z]{2}$")] = None):
+def shop(request: Request, db: CallerDb, country: Annotated[Optional[str], Query(pattern=r"^([A-Z]{2}|\*)$")] = None):
     return _shop(db, request, country)
 
 
-@router.post("/buy", summary="Start paying for a bundle: a Paystack checkout")
+@router.post("/buy", summary="Start paying for a bundle: the payment provider's page")
 def buy(body: BuyIn, request: Request, db: UserDb):
     where = _shop(db, request, body.country)
     if not where["can_buy"]:
         raise Refusal(409, "Bundles can't be bought here yet.", code="not_on_sale")
     order = db.rpc("train_buy", {"p_bundle": body.bundle, "p_days": body.days, "p_country": where["country"]}).execute().data
-    if not order.get("email"):
-        raise Refusal(409, "Add an email address to your account to pay.", code="email_required")
+    back = f"{settings.SITE_URL}/train/bundles?ref={order['reference']}"
     try:
-        url = paystack.initialize(
-            email=order["email"], amount_minor=order["charge_minor"], currency=order["currency"],
-            reference=order["reference"], callback_url=f"{settings.SITE_URL}/train/bundles?ref={order['reference']}",
-            metadata={"bundle": order["bundle"], "payer_id": order["payer_id"]})
+        if order["provider"] == "fapshi":
+            url = fapshi.initialize(
+                amount_minor=order["charge_minor"], currency=order["currency"], reference=order["reference"],
+                callback_url=back, message=f"Ocheso: {order['name']}, {order['days']} days", email=order.get("email"))
+        else:
+            if not order.get("email"):
+                raise Refusal(409, "Add an email address to your account to pay.", code="email_required")
+            url = paystack.initialize(
+                email=order["email"], amount_minor=order["charge_minor"], currency=order["currency"],
+                reference=order["reference"], callback_url=back,
+                metadata={"bundle": order["bundle"], "payer_id": order["payer_id"]})
     except paystack.PaystackError as e:
         raise Refusal(e.status, e.detail, code=e.code)
     return {"reference": order["reference"], "authorization_url": url}
 
 
-@router.get("/payments/{reference}", summary="A bundle you paid for; checks with Paystack while it is open")
+@router.get("/payments/{reference}", summary="A bundle you paid for; asks the payment provider while it is open")
 def payment(reference: str, db: UserDb):
     def look() -> dict:
         found = db.rpc("train_payment", {"p_reference": reference}).execute().data \
@@ -101,10 +111,12 @@ def payment(reference: str, db: UserDb):
         return found
 
     found = look()
-    # `abandoned` too: someone who took over an hour may still have paid.
-    if found["status"] in ("initialized", "abandoned") and paystack.enabled():
+    # `abandoned` too: someone who took over an hour may still have paid. And a
+    # Fapshi page can be paid after a failed try.
+    unsure = ("initialized", "abandoned", "failed") if found["provider"] == "fapshi" else ("initialized", "abandoned")
+    if found["status"] in unsure and money.PROVIDERS[found["provider"]].enabled():
         try:
-            money.settle(reference)
+            money.settle(reference, provider=found["provider"])
         except paystack.PaystackError as e:
             log.warning("verify %s: %s", reference, e.code)
         except APIError as e:
@@ -113,9 +125,31 @@ def payment(reference: str, db: UserDb):
     return found
 
 
+@router.post("/fapshi/webhook", include_in_schema=False)
+async def fapshi_webhook(request: Request):
+    """Fapshi's one notice about a payment. It isn't signed, so past its fixed
+    secret it is only a reason to ask Fapshi. Never sent again, so a failure
+    here is left to the tick."""
+    if not fapshi.secret_ok(request.headers.get("x-wh-secret")):
+        raise Refusal(401, "Bad secret.", code="bad_signature")
+    try:
+        event = await request.json()
+    except ValueError:
+        raise Refusal(400, "Not JSON.", code="bad_request")
+    ref = str(event.get("externalId") or "") if isinstance(event, dict) else ""
+    if paystack.REFERENCE.match(ref):
+        try:
+            await run_in_threadpool(money.settle, ref, provider="fapshi")
+        except paystack.PaystackError as e:
+            log.warning("fapshi %s not verified: %s", ref, e.code)
+        except APIError as e:
+            log.error("fapshi %s refused: %s", ref, e.message)
+    return {"ok": True}
+
+
 @router.get("/admin", summary="Find a customer; the bundles running now (staff)")
 def admin(db: UserDb, q: Annotated[Optional[str], Query(max_length=120)] = None):
-    return {**db.rpc("train_admin", {"p_q": q}).execute().data, "paystack_mode": settings.paystack_mode}
+    return {**db.rpc("train_admin", {"p_q": q}).execute().data, "modes": _modes()}
 
 
 @router.get("/admin/customers/{user_id}", summary="One customer: levels reached, every bundle ever (staff)")
@@ -136,19 +170,34 @@ def admin_revoke(grant_id: UUID, db: UserDb):
     return db.rpc("train_admin_revoke", {"p_grant": str(grant_id)}).execute().data
 
 
-@router.post("/admin/grants/{grant_id}/refund", summary="Refund a bought bundle to the card and close it (admin)")
+@router.post("/admin/grants/{grant_id}/refund", summary="Refund a bought bundle and close it (admin)")
 def admin_refund(grant_id: UUID, db: UserDb):
-    if not paystack.enabled():
-        raise Refusal(503, "Refunds need Paystack switched on.", code="payments_unavailable")
     r = db.rpc("train_admin_refund", {"p_grant": str(grant_id)}).execute().data
-    # If Paystack is slow or refuses now, the tick sends it again.
-    sent = money.send_refund(r)
-    return {"sent": sent, "customer": db.rpc("train_admin_customer", {"p_user": r["user_id"]}).execute().data}
+    # Paystack sends the money back itself, and if it can't now the tick asks
+    # again. Fapshi can't: someone sends it by hand, then calls refund-sent.
+    by_hand = r["provider"] == "fapshi"
+    sent = not by_hand and money.send_refund(r)
+    return {"sent": sent, "by_hand": by_hand,
+            "customer": db.rpc("train_admin_customer", {"p_user": r["user_id"]}).execute().data}
 
 
-@router.post("/admin/shops/{country}", summary="Put bundles on sale in a country, or stop (admin)")
-def admin_shop(country: Annotated[str, Path(pattern="^[A-Z]{2}$")], body: ShopIn, db: UserDb):
-    if body.on and settings.paystack_mode != "live":
-        raise Refusal(409, "Bundles can go on sale once the API has Paystack's live key.", code="payments_unavailable")
-    return {**db.rpc("train_admin_shop", {"p_country": country, "p_on": body.on}).execute().data,
-            "paystack_mode": settings.paystack_mode}
+@router.post("/admin/grants/{grant_id}/refund-sent", summary="A mobile money refund was sent by hand (admin)")
+def admin_refund_sent(grant_id: UUID, db: UserDb):
+    return db.rpc("train_admin_refund_sent", {"p_grant": str(grant_id)}).execute().data
+
+
+@router.post("/admin/shops/{country}", summary="Change a shop: its prices, who sees it, whether it sells (admin)")
+def admin_shop(country: Annotated[str, Path(pattern=r"^([A-Z]{2}|\*)$")], body: ShopIn, db: UserDb):
+    if body.prices is not None or body.shown is not None or body.default is not None:
+        out = db.rpc("train_admin_pricing", {
+            "p_country": country, "p_shown": body.shown, "p_default": body.default,
+            "p_prices": [p.model_dump() for p in body.prices] if body.prices is not None else None}).execute().data
+    else:
+        out = db.rpc("train_admin", {}).execute().data
+    if body.on is not None:
+        shop = next((s for s in out["shops"] if s["country"] == country), None)
+        if body.on and _modes().get(shop and shop["provider"], "off") != "live":
+            raise Refusal(409, "Bundles can go on sale there once the API has the payment provider's live key.",
+                          code="payments_unavailable")
+        out = db.rpc("train_admin_shop", {"p_country": country, "p_on": body.on}).execute().data
+    return {**out, "modes": _modes()}

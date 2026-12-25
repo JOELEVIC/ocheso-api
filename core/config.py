@@ -64,6 +64,15 @@ class Settings(BaseSettings):
     PAYSTACK_SECRET_KEY: str = ""
     PAYSTACK_ENV: str = "test"
 
+    # Fapshi: MTN MoMo and Orange Money in Cameroon (core/academy/fapshi.py).
+    # The two credentials of a collection service in the Fapshi dashboard, and
+    # the webhook secret typed there. FAPSHI_ENV is sandbox or live: the
+    # sandbox takes pretend numbers, so with it only staff can buy.
+    FAPSHI_API_USER: str = ""
+    FAPSHI_API_KEY: str = ""
+    FAPSHI_WEBHOOK_SECRET: str = ""
+    FAPSHI_ENV: str = "sandbox"
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @model_validator(mode="after")
@@ -77,6 +86,18 @@ class Settings(BaseSettings):
                 f"sk_{self.PAYSTACK_ENV}_ key. Set both together."
             )
         return self
+
+    @model_validator(mode="after")
+    def _fapshi_env(self) -> "Settings":
+        if self.FAPSHI_ENV not in ("sandbox", "live"):
+            raise ValueError("FAPSHI_ENV must be sandbox or live.")
+        return self
+
+    @property
+    def fapshi_mode(self) -> str:
+        if not (self.FAPSHI_API_USER and self.FAPSHI_API_KEY):
+            return "off"
+        return "live" if self.FAPSHI_ENV == "live" else "test"
 
     @property
     def paystack_mode(self) -> str:

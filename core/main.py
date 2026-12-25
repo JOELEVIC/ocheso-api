@@ -81,4 +81,5 @@ def health():
     # whether received mail can be forwarded (core/inbound.py).
     return {"ok": True, "service": "ocheso-api", "mail": "on" if settings.mail_on else "off",
             "academy": "on" if settings.ACADEMY_ENABLED else "off", "paystack": settings.paystack_mode,
+            "fapshi": settings.fapshi_mode,
             "inbound": "on" if settings.inbound_on else "off"}

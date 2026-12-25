@@ -15,7 +15,7 @@ import time
 from typing import Any, Callable, Optional
 
 from academy import links as rating_links
-from academy import money, paystack
+from academy import fapshi, money, paystack
 from config import settings
 from db import academy_call, system_call
 
@@ -24,7 +24,7 @@ log = logging.getLogger("ocheso.academy.tick")
 Call = Callable[[str, dict], Any]
 
 
-# What has to run whenever Paystack is on, even with the academy closed: open
+# What has to run whenever a payment provider is on, even with the academy closed: open
 # payments, refunds, their emails, and the ledger's daily check.
 MONEY_JOBS = ("pending", "open", "mail", "audit")
 
@@ -99,15 +99,16 @@ def _holds(call: Call) -> dict:
 
 def _pending(call: Call) -> dict:
     work = call("ac-tick-pending", {}) or {}
+    open_now = [("paystack", ref) for ref in work.get("verify") or [] if paystack.enabled()]
+    open_now += [("fapshi", ref) for ref in work.get("fapshi") or [] if fapshi.enabled()]
     settled = 0
-    if paystack.enabled():
-        for ref in work.get("verify") or []:
-            try:
-                if money.settle(ref, call):
-                    settled += 1
-            except Exception:  # noqa: BLE001
-                log.warning("verify of %s failed", ref)
-    return {"abandoned": work.get("abandoned", 0), "checked": len(work.get("verify") or []), "settled": settled}
+    for provider, ref in open_now:
+        try:
+            if money.settle(ref, call, provider):
+                settled += 1
+        except Exception:  # noqa: BLE001
+            log.warning("verify of %s failed", ref)
+    return {"abandoned": work.get("abandoned", 0), "checked": len(open_now), "settled": settled}
 
 
 def _open(call: Call) -> dict:

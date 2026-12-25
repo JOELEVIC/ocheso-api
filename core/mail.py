@@ -330,6 +330,8 @@ def naira(minor: Any, currency: str = "NGN") -> str:
         amount = int(minor) / 100
     except (TypeError, ValueError):
         raise Unrenderable("amount missing") from None
+    if currency == "XAF":
+        return f"{amount:,.0f} FCFA"
     sign = "₦" if currency == "NGN" else f"{currency} "
     return f"{sign}{amount:,.0f}" if amount == int(amount) else f"{sign}{amount:,.2f}"
 

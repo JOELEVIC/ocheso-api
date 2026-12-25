@@ -56,9 +56,10 @@ class Verified:
     paid_at: Optional[str]
     # Paystack's `domain`: test or live. Falls back to the key's own mode.
     mode: Optional[str] = None
+    provider: str = "paystack"
 
     def settle_body(self) -> dict[str, Any]:
-        return {"reference": self.reference,
+        return {"reference": self.reference, "provider": self.provider,
                 "verified": {"amount": self.amount, "currency": self.currency, "id": self.id, "fees": self.fees,
                              "channel": self.channel, "paid_at": self.paid_at,
                              "mode": self.mode if self.mode in ("test", "live") else settings.paystack_mode}}

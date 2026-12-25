@@ -21,16 +21,18 @@ def keys(monkeypatch, mode: str):
     from config import settings
 
     monkeypatch.setattr(settings, "ACADEMY_ENABLED", False)
+    monkeypatch.setattr(settings, "FAPSHI_API_USER", "")
     monkeypatch.setattr(settings, "PAYSTACK_ENV", "live" if mode == "live" else "test")
     monkeypatch.setattr(settings, "PAYSTACK_SECRET_KEY", {"off": "", "test": KEY, "live": KEY.replace("test", "live")}[mode])
 
 
 def shop(on_sale=True, staff=False):
     return lambda p: {"country": p["p_country"] if p["p_country"] == "NG" else "*", "currency": "NGN",
+                      "provider": "paystack" if p["p_country"] == "NG" else None,
                       "on_sale": on_sale and p["p_country"] == "NG", "staff": staff, "prices": []}
 
 
-ORDER = {"reference": REF, "charge_minor": 250000, "currency": "NGN", "bundle": "all", "payer_id": GRANT, "email": "a@example.com"}
+ORDER = {"reference": REF, "provider": "paystack", "charge_minor": 250000, "currency": "NGN", "bundle": "all", "payer_id": GRANT, "email": "a@example.com"}
 
 
 @pytest.mark.parametrize("mode,on_sale,staff,country,can", [
@@ -82,7 +84,7 @@ def test_only_staff_may_ask_for_another_country(monkeypatch):
 def test_coming_back_verifies_then_shows_it(monkeypatch):
     keys(monkeypatch, "live")
     paid = {"n": False}
-    log = install(monkeypatch, {"train_payment": lambda p: {"reference": REF, "status": "success" if paid["n"] else "initialized"},
+    log = install(monkeypatch, {"train_payment": lambda p: {"reference": REF, "provider": "paystack", "status": "success" if paid["n"] else "initialized"},
                                 "academy_call": lambda p: paid.update(n=True) or {"status": "settled"}})
     fake_paystack(monkeypatch, {("GET", f"/transaction/verify/{REF}"): (200, {"status": True, "data": {
         "reference": REF, "status": "success", "amount": 250000, "currency": "NGN", "id": 5, "fees": 3750, "domain": "live"}})})
@@ -117,13 +119,139 @@ def test_the_tick_minds_the_money_while_the_academy_is_closed():
 
 def test_refunds_and_the_sale_switch(monkeypatch):
     keys(monkeypatch, "test")
-    log = install(monkeypatch, {"train_admin_refund": {"refund_id": "r1", "reference": REF, "amount_minor": 250000, "user_id": GRANT},
-                                "train_admin_customer": {"id": GRANT}, "academy_call": {}, "train_admin_shop": {"shops": []}})
+    log = install(monkeypatch, {"train_admin_refund": {"refund_id": "r1", "provider": "paystack", "reference": REF, "amount_minor": 250000, "user_id": GRANT},
+                                "train_admin_customer": {"id": GRANT}, "academy_call": {}, "train_admin": {"shops": [{"country": "NG", "provider": "paystack"}]}, "train_admin_shop": {"shops": []}})
     hits = fake_paystack(monkeypatch, {("POST", "/refund"): (200, {"status": True, "data": {"id": 77}})})
-    assert client.post(f"/v1/train/admin/grants/{GRANT}/refund", headers=AUTH).json() == {"sent": True, "customer": {"id": GRANT}}
+    assert client.post(f"/v1/train/admin/grants/{GRANT}/refund", headers=AUTH).json() == {"sent": True, "by_hand": False, "customer": {"id": GRANT}}
     assert hits[0][2] == {"transaction": REF, "amount": 250000}
     assert signed_calls(log, "ac-refund-started")[0]["provider_refund_id"] == "77"
     assert client.post("/v1/train/admin/shops/NG", headers=AUTH, json={"on": True}).status_code == 409
     assert client.post("/v1/train/admin/shops/NG", headers=AUTH, json={"on": False}).status_code == 200
     keys(monkeypatch, "live")
     assert client.post("/v1/train/admin/shops/NG", headers=AUTH, json={"on": True}).status_code == 200
+
+
+# --- Fapshi (Cameroon) ---------------------------------------------------------------
+
+CM = {**AUTH, "x-vercel-ip-country": "CM"}
+CM_SHOP = {"country": "CM", "currency": "XAF", "provider": "fapshi", "on_sale": True, "staff": False, "prices": []}
+CM_ORDER = {"reference": REF, "provider": "fapshi", "charge_minor": 200000, "currency": "XAF", "bundle": "all", "name": "Every room",
+            "days": 30, "payer_id": GRANT, "email": None}
+
+
+def fapshi_on(monkeypatch, routes: dict, env: str = "live"):
+    import httpx
+
+    from academy import fapshi
+    from config import settings
+
+    keys(monkeypatch, "off")
+    for k, v in {"API_USER": "user-1", "API_KEY": "key-1", "WEBHOOK_SECRET": "whsec", "ENV": env}.items():
+        monkeypatch.setattr(settings, f"FAPSHI_{k}", v)
+    seen: list = []
+
+    def handler(request):
+        seen.append(request)
+        answer = routes.get((request.method, request.url.path), (404, {"message": "no"}))
+        return httpx.Response(answer[0], json=answer[1])
+
+    monkeypatch.setattr(fapshi, "TRANSPORT", httpx.MockTransport(handler))
+    return seen
+
+
+def tx(status="SUCCESSFUL", **over):
+    return {"transId": "abc123", "status": status, "amount": 2000, "revenue": 1940, "medium": "mobile money",
+            "externalId": REF, "userId": REF, "dateInitiated": "2026-12-25", **over}
+
+
+def test_a_fapshi_checkout_is_in_whole_francs(monkeypatch):
+    hits = fapshi_on(monkeypatch, {("POST", "/initiate-pay"): (200, {"link": "https://checkout.fapshi.com/x", "transId": "abc123"})})
+    install(monkeypatch, {"train_shop": CM_SHOP, "train_buy": CM_ORDER})
+    assert client.get("/v1/train/shop", headers=CM).json()["can_buy"] is True
+    r = client.post("/v1/train/buy", headers=CM, json={"bundle": "all", "days": 30})
+    assert r.json() == {"reference": REF, "authorization_url": "https://checkout.fapshi.com/x"}
+    assert hits[0].url.host == "live.fapshi.com" and hits[0].headers["apiuser"] == "user-1" and hits[0].headers["apikey"] == "key-1"
+    import json
+    body = json.loads(hits[0].content)
+    assert body["amount"] == 2000 and body["externalId"] == body["userId"] == REF and "email" not in body
+    assert body["redirectUrl"].endswith(f"/train/bundles?ref={REF}")
+
+
+def test_the_sandbox_sells_only_to_staff(monkeypatch):
+    fapshi_on(monkeypatch, {}, env="sandbox")
+    install(monkeypatch, {"train_shop": CM_SHOP})
+    assert client.get("/v1/train/shop", headers=CM).json()["can_buy"] is False
+    install(monkeypatch, {"train_shop": {**CM_SHOP, "staff": True}})
+    found = client.get("/v1/train/shop", headers=CM).json()
+    assert found["can_buy"] is True and found["mode"] == "test"
+
+
+def test_coming_back_from_fapshi_asks_fapshi(monkeypatch):
+    fapshi_on(monkeypatch, {("GET", f"/transaction/{REF}"): (200, [tx("FAILED"), tx(), tx(externalId="OCH-0000000000000000", amount=9)])})
+    log = install(monkeypatch, {"train_payment": {"reference": REF, "provider": "fapshi", "status": "failed"}, "academy_call": {"status": "settled"}})
+    assert client.get(f"/v1/train/payments/{REF}", headers=AUTH).status_code == 200
+    (settled,) = signed_calls(log, "ac-settle")
+    v = settled["verified"]
+    assert settled["provider"] == "fapshi" and (v["amount"], v["currency"], v["fees"], v["mode"]) == (200000, "XAF", 6000, "live")
+
+
+@pytest.mark.parametrize("answer,kinds", [
+    ((200, [tx("PENDING")]), []), ((200, [tx("CREATED")]), []), ((200, []), []), ((429, {"message": "slow"}), []),
+    ((200, {"odd": 1}), []), ((200, [tx("FAILED")]), ["ac-payment-failed"]), ((200, [tx("EXPIRED")]), ["ac-payment-failed"]),
+])
+def test_only_a_successful_payment_opens_anything(monkeypatch, answer, kinds):
+    fapshi_on(monkeypatch, {("GET", f"/transaction/{REF}"): answer})
+    log = install(monkeypatch, {"train_payment": {"reference": REF, "provider": "fapshi", "status": "initialized"}, "academy_call": {}})
+    assert client.get(f"/v1/train/payments/{REF}", headers=AUTH).status_code == 200
+    assert [c["kind"] for c in signed_calls(log)] == kinds
+
+
+def test_the_fapshi_webhook_is_only_a_hint(monkeypatch):
+    hits = fapshi_on(monkeypatch, {("GET", f"/transaction/{REF}"): (200, [tx("PENDING")])})
+    log = install(monkeypatch, {"academy_call": {}})
+    lie = tx()  # the body says paid; Fapshi says pending
+    url = "/v1/train/fapshi/webhook"
+    assert client.post(url, json=lie).status_code == 401 and client.post(url, json=lie, headers={"x-wh-secret": "no"}).status_code == 401
+    assert not hits
+    assert client.post(url, json=lie, headers={"x-wh-secret": "whsec"}).json() == {"ok": True}
+    assert len(hits) == 1 and signed_calls(log) == []
+    assert client.post(url, json={"externalId": "../balance"}, headers={"x-wh-secret": "whsec"}).status_code == 200 and len(hits) == 1
+    from config import settings
+    monkeypatch.setattr(settings, "FAPSHI_WEBHOOK_SECRET", "")
+    assert client.post(url, json=lie, headers={"x-wh-secret": ""}).status_code == 401
+
+
+def test_a_mobile_money_refund_is_sent_by_hand(monkeypatch):
+    hits = fapshi_on(monkeypatch, {})
+    log = install(monkeypatch, {"train_admin_refund": {"refund_id": "r1", "provider": "fapshi", "reference": REF, "amount_minor": 200000, "user_id": GRANT},
+                                "train_admin_customer": {"id": GRANT}, "train_admin_refund_sent": {"id": GRANT}})
+    r = client.post(f"/v1/train/admin/grants/{GRANT}/refund", headers=AUTH).json()
+    assert r == {"sent": False, "by_hand": True, "customer": {"id": GRANT}} and not hits and signed_calls(log) == []
+    assert client.post(f"/v1/train/admin/grants/{GRANT}/refund-sent", headers=AUTH).json() == {"id": GRANT}
+
+
+def test_prices_from_the_console(monkeypatch):
+    fapshi_on(monkeypatch, {}, env="sandbox")
+    log = install(monkeypatch, {"train_admin_pricing": {"shops": [{"country": "CM", "provider": "fapshi"}]}, "train_admin_shop": {"shops": []},
+                                "train_admin": {"shops": [{"country": "CM", "provider": "fapshi"}]}})
+    price = {"bundle": "all", "days": 30, "amount_minor": 150000}
+    r = client.post("/v1/train/admin/shops/CM", headers=AUTH, json={"prices": [price], "default": True})
+    assert r.json()["modes"] == {"paystack": "off", "fapshi": "test"}
+    assert log[-1][3] == {"p_country": "CM", "p_prices": [price], "p_shown": None, "p_default": True}
+    assert client.post("/v1/train/admin/shops/CM", headers=AUTH, json={"on": True}).status_code == 409
+    for bad in ({"prices": []}, {"prices": [{**price, "amount_minor": 0}]}, {"default": False}):
+        assert client.post("/v1/train/admin/shops/CM", headers=AUTH, json=bad).status_code == 422
+
+
+def test_the_tick_asks_fapshi_too(monkeypatch):
+    from academy import tick
+
+    fapshi_on(monkeypatch, {("GET", f"/transaction/{REF}"): (200, [tx()])})
+    calls: list = []
+
+    def call(kind, body):
+        calls.append(kind)
+        return {"ac-tick-due": {"due": ["pending"]}, "ac-tick-pending": {"verify": ["OCH-1111111111111111"], "fapshi": [REF]}}.get(kind, {"ok": 1})
+
+    assert tick.run_tick(call, only=tick.MONEY_JOBS)["done"]["pending"] == {"abandoned": 0, "checked": 1, "settled": 1}
+    assert calls.count("ac-settle") == 1

@@ -170,8 +170,8 @@ sql(f"insert into auth.users (id, email) values ('{BUYER}', 'train_buyer@example
     f" on conflict (id) do update set username = excluded.username")
 
 
-def settle(ref: str, amount: int, fees: int = 2250, currency: str = "NGN") -> tuple[bool, str]:
-    v = json.dumps({"reference": ref, "verified": {"amount": amount, "currency": currency, "id": "9", "fees": fees,
+def settle(ref: str, amount: int, fees: int = 2250, currency: str = "NGN", provider: str = "paystack") -> tuple[bool, str]:
+    v = json.dumps({"reference": ref, "provider": provider, "verified": {"amount": amount, "currency": currency, "id": "9", "fees": fees,
                                                     "channel": "card", "mode": "live"}})
     return sql(f"select private.ac_settle_payment('{v}')")
 
@@ -191,15 +191,27 @@ shop = ask("select train_shop('NG')", ANON)
 check("Nigeria's prices", {(x["bundle"], x["days"]): x["amount_minor"] for x in shop["prices"]} == {
     ("attack", 30): 150000, ("defence", 30): 150000, ("depth", 30): 150000, ("all", 30): 250000, ("all", 365): 2000000}
       and shop["currency"] == "NGN" and not shop["on_sale"], shop)
+shop = ask("select train_shop('CM')", ANON)
+check("Cameroon's prices are in francs, paid through Fapshi", (shop["currency"], shop["provider"], shop["on_sale"]) == ("XAF", "fapshi", False)
+      and [x["amount_minor"] for x in shop["prices"]] == [100000, 100000, 100000, 200000, 1500000], shop)
+check("for now everywhere else sees them too", [ask(f"select train_shop({c})", ANON)["country"] for c in ("'FR'", "null", "'*'")] == ["CM"] * 3)
+check("staff can look at a shop by name", ask("select train_shop('*', true)", SUPPORT)["currency"] == "USD"
+      and ask("select train_shop('*', true)", FREE)["country"] == "CM")
+denied("only an admin changes prices", "select train_admin_pricing('CM', null, null, true)", SUPPORT, "staff_only")
+shops = {x["country"]: x for x in ask("select train_admin_pricing('*', null, null, true)", ADMIN)["shops"]}
+check("dollars can be the default instead", shops["*"]["is_default"] and not shops["CM"]["is_default"])
 shop = ask("select train_shop('FR')", ANON)
 check("everywhere else sees dollars", shop["currency"] == "USD" and shop["country"] == "*"
       and [x["amount_minor"] for x in shop["prices"]] == [500, 500, 500, 1000, 7200], shop)
+ask("select train_admin_pricing('NG', null, false, null)", ADMIN)
+check("a shop can be hidden from its own country", ask("select train_shop('NG')", ANON)["country"] == "*")
+ask("select train_admin_pricing('NG', null, true, null)", ADMIN)
 check("no country at all is everywhere else", ask("select train_shop(null)", ANON)["country"] == "*")
 denied("a visitor can't buy", "select train_buy('all', 30, 'NG')", ANON, "permission denied")
 denied("nobody buys before it is on sale", "select train_buy('all', 30, 'NG')", BUYER, "not_on_sale")
 denied("only an admin puts it on sale", "select train_admin_shop('NG', true)", SUPPORT, "staff_only")
 denied("dollars can't be put on sale", "select train_admin_shop('*', true)", ADMIN, "no_such_shop")
-check("an admin puts Nigeria on sale", ask("select train_admin_shop('NG', true)", ADMIN)["shops"][0]["on_sale"] is True)
+check("an admin puts Nigeria on sale", ask("select train_admin_shop('NG', true)", ADMIN)["shops"][1]["on_sale"] is True)
 denied("not elsewhere", "select train_buy('all', 30, 'FR')", BUYER, "not_in_your_country")
 denied("...nor by naming the star", "select train_buy('all', 30, '*')", BUYER, "not_in_your_country")
 denied("a year of one bundle isn't sold", "select train_buy('attack', 365, 'NG')", BUYER, "no_such_offer")
@@ -249,11 +261,55 @@ gift = next(x for x in gift if x["bundle"] == "depth")
 denied("a gift can't be refunded", f"select train_admin_refund('{gift['id']}')", ADMIN, "not_bought")
 denied("...or sold to its owner", "select train_buy('depth', 30, 'NG')", BUYER, "already_yours")
 shops = ask("select train_admin()", SUPPORT)["shops"]
-check("sales so far", (shops[0]["sold"], shops[0]["taken_minor"]) == (2, 300000), shops)
+check("sales so far", (shops[1]["sold"], shops[1]["taken_minor"]) == (2, 300000), shops)
 for _ in range(6):
     ask("select train_buy('defence', 30, 'NG')", BUYER)
 denied("ten tries an hour", "select train_buy('defence', 30, 'NG')", BUYER, "rate_limited")
 ask("select train_admin_shop('NG', false)", ADMIN)
+
+# Cameroon, through Fapshi.
+CAM = str(uuid.uuid4())
+sql(f"insert into auth.users (id, email) values ('{CAM}', 'train_cam@example.com');"
+    f"insert into profiles (id, username, display_name) values ('{CAM}', 'train_cam', 'Train Cameroon')"
+    f" on conflict (id) do update set username = excluded.username")
+
+
+def prices(rows) -> str:
+    return "'" + json.dumps([{"bundle": b, "days": d, "amount_minor": a} for b, d, a in rows]) + "'::jsonb"
+
+
+for name, rows in (("a bundle nobody has", [("nope", 30, 100000)]), ("90 days", [("all", 90, 100000)]), ("half a franc", [("all", 30, 100050)]),
+                   ("under 100 francs", [("all", 30, 9900)]), ("nothing at all", []), ("a price below zero", [("all", 30, -100000)])):
+    denied(f"a price list with {name} is refused", f"select train_admin_pricing('CM', {prices(rows)})", ADMIN, "price")
+ask(f"select train_admin_pricing('CM', {prices([('all', 30, 150000), ('attack', 30, 70000)])})", ADMIN)
+check("new prices show at once", [(x["bundle"], x["amount_minor"]) for x in ask("select train_shop('CM')", ANON)["prices"]] == [("attack", 70000), ("all", 150000)])
+ask("select train_admin_shop('CM', true)", ADMIN)
+denied("what was taken off the list isn't sold", "select train_buy('depth', 30, 'CM')", CAM, "no_such_offer")
+m = ask("select train_buy('all', 30, 'CM')", CAM)
+check("an order in francs, for Fapshi", (m["provider"], m["charge_minor"], m["currency"]) == ("fapshi", 150000, "XAF"), m)
+ok, out = settle(m["reference"], 150000, currency="XAF")
+check("Paystack's word can't settle it", not ok and "not_found" in out, out)
+ask(f"select train_admin_pricing('CM', {prices([('all', 30, 200000)])})", ADMIN)
+ok, out = settle(m["reference"], 150000, fees=4500, currency="XAF", provider="fapshi")
+check("paid at the price they were shown", ok and days_left(CAM, "all") == "30", out)
+check("the books, in francs", books(m["reference"]) == {"provider_clearing": 145500, "provider_fees": 4500, "platform_revenue": -150000}, books(m["reference"]))
+g = ask(f"select train_admin_customer('{CAM}')", SUPPORT)["grants"][0]
+denied("no refund to confirm before one is asked for", f"select train_admin_refund_sent('{g['id']}')", ADMIN, "nothing_to_send")
+r = ask(f"select train_admin_refund('{g['id']}')", ADMIN)
+check("a mobile money refund closes the pass and waits for a person", r["provider"] == "fapshi" and days_left(CAM, "all") == "")
+sql(f"update private.academy_refunds set created_at = now() - interval '1 hour' where id = '{r['refund_id']}'")
+check("the tick never sends it to Paystack", r["refund_id"] not in sql("select private.ac_tick_open('{}')")[1])
+denied("support can't say it was sent", f"select train_admin_refund_sent('{g['id']}')", SUPPORT, "staff_only")
+g = ask(f"select train_admin_refund_sent('{g['id']}')", ADMIN)["grants"][0]
+check("sent by hand: refunded", g["paid"]["refund"] == "processed" and books(m["reference"])["provider_clearing"] == -4500, g)
+denied("...once", f"select train_admin_refund_sent('{g['id']}')", ADMIN, "nothing_to_send")
+old = [ask("select train_buy('all', 30, 'CM')", CAM)["reference"] for _ in range(3)]
+sql(f"update payments set created_at = now() - interval '10 minutes', status = 'failed' where reference = '{old[0]}';"
+    f"update payments set created_at = now() - interval '26 hours' where reference = '{old[1]}'")
+t = json.loads(sql("select private.ac_tick_pending('{}')")[1])
+check("the tick asks Fapshi about open and failed links, not dead or new ones",
+      old[0] in t["fapshi"] and old[1] not in t["fapshi"] and old[2] not in t["fapshi"] and not set(old) & set(t["verify"]), t)
+check("a link past its day is abandoned", sql(f"select status from payments where reference = '{old[1]}'")[1] == "abandoned")
 check("staff can try it while it is off", "reference" in ask("select train_buy('all', 30, 'NG')", ADMIN))
 check("the whole ledger still balances", sql("select coalesce(sum(amount_minor), 0) from private.ledger_entries")[1] == "0")
 

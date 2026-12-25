@@ -12,7 +12,7 @@ from typing import Any, Callable, Optional
 
 from postgrest import APIError
 
-from academy import paystack
+from academy import fapshi, paystack
 from config import settings
 from db import academy_call
 
@@ -21,9 +21,17 @@ log = logging.getLogger("ocheso.academy.money")
 Call = Callable[[str, dict], Any]
 
 
-def settle(reference: str, call: Call = academy_call) -> Optional[dict]:
-    """Ask Paystack about a charge and settle it if it succeeded."""
-    verified = paystack.verify(reference)
+PROVIDERS = {"paystack": paystack, "fapshi": fapshi}
+
+
+def enabled() -> bool:
+    """Is any payment provider connected?"""
+    return any(p.enabled() for p in PROVIDERS.values())
+
+
+def settle(reference: str, call: Call = academy_call, provider: str = "paystack") -> Optional[dict]:
+    """Ask the provider about a charge and settle it if it succeeded."""
+    verified = PROVIDERS[provider].verify(reference)
     if verified.status == "success":
         return call("ac-settle", verified.settle_body())
     if verified.status in ("failed", "abandoned"):
