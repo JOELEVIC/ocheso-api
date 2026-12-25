@@ -33,7 +33,7 @@ bearers (db.py); each travels as a hash inside a request this API signs.
 from __future__ import annotations
 
 from config import settings
-from routers import academy, embed, inbound, internal, invites, orgs, participants, platform, play, profiles, staff, tournaments
+from routers import academy, embed, inbound, internal, invites, orgs, participants, platform, play, profiles, staff, tournaments, train
 from web import make_app
 
 # The light function. Agents (/v1/agents, /v1/agent-keys, /v1/connect) are a
@@ -60,6 +60,7 @@ app.include_router(platform.router)
 app.include_router(embed.router)
 app.include_router(internal.router)
 app.include_router(academy.router)
+app.include_router(train.router)
 app.include_router(inbound.router)
 
 

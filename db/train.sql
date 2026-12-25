@@ -1,0 +1,436 @@
+-- =============================================================================
+-- Train's rooms: levels you open by playing, bundles that open the rest
+-- =============================================================================
+-- Applied by hand after academy.sql (db/apply.sh), idempotent. Needs academy.sql
+-- for its staff roles (private.academy_is), its audit log (private.ac_audit) and
+-- its way of refusing (private.ac_fail: SQLSTATE OA + status, code as the HINT).
+--
+--   train_items     the positions (db/train_content.sql, generated)
+--   train_rooms     the seven rooms
+--   train_bundles   what can be sold or given: a named set of rooms
+--   train_grants    who holds a bundle, until when, and who gave it
+--   train_runs      every finished level, graded here
+--   train_plans     the three rooms chosen for someone's day
+--
+-- Two locks, checked in this order by private.train_gate():
+--   1. the bundle: levels above train_free_levels() need an active grant for
+--      a bundle holding that room;
+--   2. playing: a level opens when the one before it is passed. A grant with
+--      open_all skips this lock (for trying things out, or a coach's pupil).
+--
+-- Nobody but these functions reads or writes the tables. Practice is never
+-- rated: nothing here touches a rating or the Ocheso Index.
+-- =============================================================================
+
+create or replace function private.train_free_levels() returns int language sql immutable as $$ select 3 $$;
+create or replace function private.train_per_level()   returns int language sql immutable as $$ select 6 $$;
+create or replace function private.train_pass()        returns int language sql immutable as $$ select 4 $$;
+
+create table if not exists public.train_rooms (
+  key       text primary key check (key ~ '^[a-z]{3,16}$'),
+  name      text not null,
+  position  int not null
+);
+insert into public.train_rooms (key, name, position) values
+  ('shots', 'Shots', 1), ('mates', 'Mates', 2), ('safe', 'Safe or Slip', 3), ('replay', 'Spot the Slip', 4),
+  ('holds', 'Hold On', 5), ('endings', 'Endings', 6), ('blind', 'Blind Board', 7)
+on conflict (key) do update set name = excluded.name, position = excluded.position;
+-- How long each room is. Blind Board climbs further: from five pieces held in
+-- mind to a whole game with no board (tools/build_train_content.py, BLIND).
+alter table public.train_rooms add column if not exists levels int not null default 10 check (levels between 1 and 20);
+update public.train_rooms set levels = 20 where key = 'blind' and levels <> 20;
+create or replace function private.train_levels(p_room text)
+returns int language sql stable security definer set search_path = public, extensions as $$
+  select levels from train_rooms where key = p_room
+$$;
+
+create table if not exists public.train_bundles (
+  key       text primary key check (key ~ '^[a-z][a-z-]{2,30}$'),
+  name      text not null,
+  line      text not null,
+  rooms     text[] not null check (cardinality(rooms) > 0),
+  position  int not null,
+  active    boolean not null default true
+);
+insert into public.train_bundles (key, name, line, rooms, position) values
+  ('attack',  'Attack',     'See the winning shot and finish the game.',          '{shots,mates}', 1),
+  ('defence', 'Defence',    'Stop giving points away.',                            '{safe,replay,holds}', 2),
+  ('depth',   'Depth',      'Convert endings and see further ahead.',              '{endings,blind}', 3),
+  ('all',     'Every room', 'All seven rooms, every level.',
+   '{shots,mates,safe,replay,holds,endings,blind}', 4)
+on conflict (key) do update set name = excluded.name, line = excluded.line, rooms = excluded.rooms,
+                                position = excluded.position;
+
+create table if not exists public.train_items (
+  id       text primary key,
+  room     text not null references public.train_rooms(key),
+  level    int not null check (level between 1 and 20),
+  pos      int not null check (pos between 1 and 6),
+  payload  jsonb not null,
+  -- The answer, move by move (UCI), or for `replay` the index of the slip.
+  key      text[] not null,
+  unique (room, level, pos)
+);
+
+create table if not exists public.train_grants (
+  id          uuid primary key default gen_random_uuid(),
+  user_id     uuid not null references public.profiles(id) on delete cascade,
+  bundle      text not null references public.train_bundles(key),
+  starts_at   timestamptz not null default now(),
+  ends_at     timestamptz,                    -- null: until someone takes it back
+  open_all    boolean not null default false,
+  source      text not null default 'staff' check (source in ('staff', 'purchase')),
+  note        text check (char_length(note) <= 300),
+  granted_by  uuid references public.profiles(id) on delete set null,
+  created_at  timestamptz not null default now(),
+  revoked_at  timestamptz,
+  revoked_by  uuid references public.profiles(id) on delete set null,
+  check (ends_at is null or ends_at > starts_at)
+);
+create index if not exists train_grants_user on public.train_grants (user_id) where revoked_at is null;
+
+create table if not exists public.train_runs (
+  id       bigserial primary key,
+  user_id  uuid not null references public.profiles(id) on delete cascade,
+  room     text not null references public.train_rooms(key),
+  level    int not null,
+  score    int not null check (score between 0 and 6),
+  passed   boolean not null,
+  day      date not null,                     -- the player's own day
+  at       timestamptz not null default now()
+);
+create index if not exists train_runs_user on public.train_runs (user_id, room, level);
+create index if not exists train_runs_day  on public.train_runs (user_id, day);
+
+create table if not exists public.train_plans (
+  user_id  uuid not null references public.profiles(id) on delete cascade,
+  day      date not null,
+  rooms    text[] not null,
+  primary key (user_id, day)
+);
+
+do $$
+declare t text;
+begin
+  foreach t in array array['train_rooms', 'train_bundles', 'train_items', 'train_grants', 'train_runs', 'train_plans'] loop
+    execute format('alter table public.%I enable row level security', t);
+    execute format('revoke all on public.%I from public, anon, authenticated', t);
+  end loop;
+end $$;
+revoke all on sequence public.train_runs_id_seq from public, anon, authenticated;
+
+-- -----------------------------------------------------------------------------
+-- The two locks
+-- -----------------------------------------------------------------------------
+create or replace function private.train_grant_active(g public.train_grants)
+returns boolean language sql stable as $$
+  select g.revoked_at is null and g.starts_at <= now() and (g.ends_at is null or g.ends_at > now())
+$$;
+
+-- What this person holds for this room: null (nothing), 'levels' (paid levels,
+-- opened by playing) or 'all' (every level at once).
+create or replace function private.train_access(p_user uuid, p_room text)
+returns text language sql stable security definer set search_path = public, extensions as $$
+  select case when bool_or(g.open_all) then 'all' when count(*) > 0 then 'levels' end
+    from train_grants g join train_bundles b on b.key = g.bundle
+   where g.user_id = p_user and p_room = any (b.rooms) and private.train_grant_active(g)
+$$;
+
+-- How many levels in a row, from the first, this person has passed.
+create or replace function private.train_reached(p_user uuid, p_room text)
+returns int language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(min(n) - 1, private.train_levels(p_room))::int
+    from generate_series(1, private.train_levels(p_room)) n
+   where not exists (select 1 from train_runs r
+                      where r.user_id = p_user and r.room = p_room and r.level = n and r.passed)
+$$;
+
+-- Null when the level is open, otherwise why not: sign_in, bundle or play.
+create or replace function private.train_gate(p_user uuid, p_room text, p_level int)
+returns text language plpgsql stable security definer set search_path = public, extensions as $$
+declare access text;
+begin
+  if p_level = 1 then return null; end if;
+  if p_user is null then return 'sign_in'; end if;
+  access := private.train_access(p_user, p_room);
+  if p_level > private.train_free_levels() and access is null then return 'bundle'; end if;
+  if access = 'all' or private.train_reached(p_user, p_room) >= p_level - 1 then return null; end if;
+  return 'play';
+end $$;
+
+create or replace function private.train_check(p_room text, p_level int)
+returns void language plpgsql stable security definer set search_path = public, extensions as $$
+declare why text;
+begin
+  if not exists (select 1 from train_rooms where key = p_room)
+     or p_level is null or p_level not between 1 and private.train_levels(p_room) then
+    perform private.ac_fail(404, 'no_such_level', 'There is no such level.');
+  end if;
+  why := private.train_gate(auth.uid(), p_room, p_level);
+  if why = 'sign_in' then
+    perform private.ac_fail(401, 'sign_in', 'Sign in to go past level 1. It keeps your levels on every device.');
+  elsif why = 'bundle' then
+    perform private.ac_fail(403, 'needs_bundle', format('Level %s needs a bundle.', p_level));
+  elsif why = 'play' then
+    perform private.ac_fail(403, 'play_first', format('Pass level %s first.', private.train_reached(auth.uid(), p_room) + 1));
+  end if;
+end $$;
+
+-- The caller's own calendar day, as their device says it. Trusted only within
+-- a day of ours, which is as far apart as two time zones can be.
+create or replace function private.train_day(p_day date)
+returns date language sql stable as $$
+  select case when p_day between (now() at time zone 'utc')::date - 1 and (now() at time zone 'utc')::date + 1
+              then p_day else (now() at time zone 'utc')::date end
+$$;
+
+-- -----------------------------------------------------------------------------
+-- Playing
+-- -----------------------------------------------------------------------------
+-- The page answers at once, so the answers travel with the positions. The
+-- score that opens the next level is still worked out here (train_finish).
+create or replace function public.train_level(p_room text, p_level int)
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  perform private.train_check(p_room, p_level);
+  return jsonb_build_object('room', p_room, 'level', p_level, 'pass', private.train_pass(),
+    'items', coalesce((select jsonb_agg(jsonb_build_object('id', i.id, 'key', to_jsonb(i.key)) || i.payload order by i.pos)
+                         from train_items i where i.room = p_room and i.level = p_level), '[]'::jsonb));
+end $$;
+
+-- p_answers: {"<item id>": ["e2e4", ...]}, every position of the level.
+create or replace function public.train_finish(p_room text, p_level int, p_answers jsonb, p_day date default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me     uuid := auth.uid();
+  got    int;
+  before int;
+begin
+  if me is null then
+    perform private.ac_fail(401, 'sign_in', 'Sign in to keep your result.');
+  end if;
+  perform private.train_check(p_room, p_level);
+  if jsonb_typeof(p_answers) is distinct from 'object'
+     or (select count(*) from train_items i where i.room = p_room and i.level = p_level
+            and jsonb_typeof(p_answers -> i.id) = 'array') <> private.train_per_level() then
+    perform private.ac_fail(400, 'invalid_answers', 'Finish every position in the level first.');
+  end if;
+  -- One person finishing at a time, so two tabs can't both be "first".
+  perform pg_advisory_xact_lock(hashtextextended('train:' || me::text, 0));
+  select count(*) into got from train_items i
+   where i.room = p_room and i.level = p_level and to_jsonb(i.key) = p_answers -> i.id;
+  before := private.train_reached(me, p_room);
+  insert into train_runs (user_id, room, level, score, passed, day)
+  values (me, p_room, p_level, got, got >= private.train_pass(), private.train_day(p_day));
+  return jsonb_build_object('score', got, 'of', private.train_per_level(), 'pass', private.train_pass(),
+    'passed', got >= private.train_pass(),
+    'first_pass', private.train_reached(me, p_room) > before,
+    'next', case when p_level < private.train_levels(p_room) then jsonb_build_object(
+              'level', p_level + 1, 'locked', private.train_gate(me, p_room, p_level + 1)) end);
+end $$;
+
+-- Everything the rooms page shows. For a visitor: the rooms, and level 1 open.
+create or replace function public.train_home(p_day date default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me    uuid := auth.uid();
+  d     date := private.train_day(p_day);
+  picks text[];
+  n     int := 0;
+  c     date;
+begin
+  if me is not null and exists (select 1 from profiles where id = me) then
+    -- Three rooms for the day, kept once chosen: the ones not tried yet come
+    -- first, then the weakest of the last two weeks.
+    insert into train_plans (user_id, day, rooms)
+    select me, d, array_agg(key order by rank)
+      from (select k.key, row_number() over (order by s.acc nulls first, k.position) as rank
+              from train_rooms k
+              left join lateral (select avg(r.score) as acc from train_runs r
+                                  where r.user_id = me and r.room = k.key and r.day > d - 14) s on true) x
+     where rank <= 3
+    on conflict do nothing;
+    select rooms into picks from train_plans where user_id = me and day = d;
+    -- The streak: days in a row with a finished level, today or up to yesterday.
+    c := case when exists (select 1 from train_runs where user_id = me and day = d) then d else d - 1 end;
+    while exists (select 1 from train_runs where user_id = me and day = c) loop
+      n := n + 1;
+      c := c - 1;
+    end loop;
+  end if;
+  return jsonb_build_object(
+    'signed_in', me is not null,
+    'free_levels', private.train_free_levels(),
+    'per_level', private.train_per_level(), 'pass', private.train_pass(),
+    'streak', n,
+    'rooms', (select jsonb_agg(jsonb_build_object(
+        'key', k.key, 'name', k.name,
+        'access', case when me is not null then private.train_access(me, k.key) end,
+        'reached', case when me is null then 0 else private.train_reached(me, k.key) end,
+        'levels', (select jsonb_agg(jsonb_build_object('level', l,
+                      'best', (select max(r.score) from train_runs r where r.user_id = me and r.room = k.key and r.level = l),
+                      'locked', private.train_gate(me, k.key, l)) order by l)
+                     from generate_series(1, k.levels) l)) order by k.position)
+      from train_rooms k),
+    'week', (select jsonb_agg(jsonb_build_object('day', g::date,
+                      'runs', (select count(*) from train_runs r where r.user_id = me and r.day = g::date)) order by g)
+               from generate_series(d - 6, d, interval '1 day') g),
+    'today', case when picks is not null then (select jsonb_agg(jsonb_build_object('room', p.room,
+                      'done', exists (select 1 from train_runs r where r.user_id = me and r.day = d and r.room = p.room)) order by p.i)
+                      from unnest(picks) with ordinality p(room, i)) end,
+    'bundles', (select jsonb_agg(jsonb_build_object('key', b.key, 'name', b.name, 'line', b.line, 'rooms', b.rooms,
+                      'held', exists (select 1 from train_grants g where g.user_id = me and g.bundle = b.key
+                                         and private.train_grant_active(g)),
+                      'ends_at', (select max(g.ends_at) from train_grants g where g.user_id = me and g.bundle = b.key
+                                     and private.train_grant_active(g)
+                                     and not exists (select 1 from train_grants f where f.user_id = me and f.bundle = b.key
+                                                       and private.train_grant_active(f) and f.ends_at is null)))
+                      order by b.position)
+                  from train_bundles b where b.active),
+    'staff', me is not null and private.academy_is('support'));
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- The console: find a customer, switch a bundle on or off for them
+-- -----------------------------------------------------------------------------
+-- Support staff may look; only an admin gives or takes, because it gives away
+-- something Ocheso sells. Each change goes to the academy's audit log.
+create or replace function private.train_staff(p_write boolean)
+returns void language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not private.academy_is(case when p_write then 'admin' else 'support' end) then
+    perform private.ac_fail(403, 'staff_only', case when p_write then 'Only an admin can change someone''s bundles.'
+                                                    else 'This page is for Ocheso staff.' end);
+  end if;
+end $$;
+
+create or replace function private.train_customer(p_user uuid)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select jsonb_build_object(
+    'id', p.id, 'username', p.username, 'display_name', p.display_name, 'email', u.email, 'joined_at', p.created_at,
+    'runs', (select count(*) from train_runs r where r.user_id = p.id),
+    'last_run', (select max(r.at) from train_runs r where r.user_id = p.id),
+    'rooms', (select jsonb_agg(jsonb_build_object('key', k.key, 'name', k.name, 'levels', k.levels,
+                        'reached', private.train_reached(p.id, k.key), 'access', private.train_access(p.id, k.key)) order by k.position)
+                from train_rooms k),
+    'grants', coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'bundle', g.bundle, 'name', b.name,
+                        'active', private.train_grant_active(g), 'open_all', g.open_all, 'source', g.source, 'note', g.note,
+                        'created_at', g.created_at, 'ends_at', g.ends_at, 'revoked_at', g.revoked_at,
+                        'granted_by', (select username from profiles where id = g.granted_by),
+                        'revoked_by', (select username from profiles where id = g.revoked_by))
+                        order by private.train_grant_active(g) desc, g.created_at desc)
+                          from train_grants g join train_bundles b on b.key = g.bundle where g.user_id = p.id), '[]'::jsonb))
+    from profiles p left join auth.users u on u.id = p.id
+   where p.id = p_user and p.kind = 'account'
+$$;
+
+create or replace function public.train_admin(p_q text default null)
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+declare
+  term text := lower(btrim(ltrim(btrim(coalesce(p_q, '')), '@')));
+  safe text := replace(replace(replace(term, '\', '\\'), '%', '\%'), '_', '\_');
+begin
+  perform private.train_staff(false);
+  return jsonb_build_object(
+    'can_change', private.academy_is('admin'),
+    'bundles', (select jsonb_agg(jsonb_build_object('key', key, 'name', name, 'line', line, 'rooms', rooms) order by position)
+                  from train_bundles where active),
+    -- Searching: by username or name from two letters, by email only in full
+    -- up to the @, so a console search can't be used to browse addresses.
+    'found', case when char_length(term) < 2 then '[]'::jsonb else coalesce((
+      select jsonb_agg(jsonb_build_object('id', id, 'username', username, 'display_name', display_name, 'email', email)
+                       order by exact desc, username)
+        from (select p.id, p.username, p.display_name, u.email,
+                     (p.username = term or lower(u.email) = term) as exact
+                from profiles p left join auth.users u on u.id = p.id
+               where p.kind = 'account'
+                 and (p.username like safe || '%' or lower(p.display_name) like '%' || safe || '%'
+                      or lower(u.email) = term or split_part(lower(u.email), '@', 1) = term)
+               order by exact desc, p.username limit 20) f), '[]'::jsonb) end,
+    'recent', coalesce((select jsonb_agg(jsonb_build_object('user_id', g.user_id, 'username', p.username,
+                     'display_name', p.display_name, 'name', b.name, 'open_all', g.open_all, 'ends_at', g.ends_at,
+                     'created_at', g.created_at) order by g.created_at desc)
+                  from (select * from train_grants x where private.train_grant_active(x) order by created_at desc limit 20) g
+                  join profiles p on p.id = g.user_id join train_bundles b on b.key = g.bundle), '[]'::jsonb));
+end $$;
+
+create or replace function public.train_admin_customer(p_user uuid)
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+declare found_one jsonb;
+begin
+  perform private.train_staff(false);
+  found_one := private.train_customer(p_user);
+  if found_one is null then
+    perform private.ac_fail(404, 'no_such_account', 'No such account.');
+  end if;
+  return found_one;
+end $$;
+
+-- Switch a bundle on. Doing it again replaces the running grant of the same
+-- bundle, so there is one answer to "until when".
+create or replace function public.train_admin_grant(p_user uuid, p_bundle text, p_days int default null,
+                                                    p_open_all boolean default false, p_note text default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  old public.train_grants;
+  new_row public.train_grants;
+begin
+  perform private.train_staff(true);
+  if not exists (select 1 from profiles where id = p_user and kind = 'account') then
+    perform private.ac_fail(404, 'no_such_account', 'No such account.');
+  end if;
+  if not exists (select 1 from train_bundles where key = p_bundle and active) then
+    perform private.ac_fail(400, 'no_such_bundle', 'There is no such bundle.');
+  end if;
+  if p_days is not null and p_days not between 1 and 3650 then
+    perform private.ac_fail(400, 'invalid_days', 'Choose between 1 and 3650 days, or no end date.');
+  end if;
+  perform pg_advisory_xact_lock(hashtextextended('train-grant:' || p_user::text, 0));
+  for old in select * from train_grants g where g.user_id = p_user and g.bundle = p_bundle and g.source = 'staff'
+                                            and private.train_grant_active(g) for update loop
+    update train_grants set revoked_at = now(), revoked_by = auth.uid() where id = old.id;
+  end loop;
+  insert into train_grants (user_id, bundle, ends_at, open_all, note, granted_by)
+  values (p_user, p_bundle, now() + make_interval(days => p_days), coalesce(p_open_all, false),
+          nullif(btrim(p_note), ''), auth.uid())
+  returning * into new_row;
+  perform private.ac_audit('train.grant', 'train_grant', new_row.id::text,
+                           case when old.id is not null then to_jsonb(old) end, to_jsonb(new_row));
+  return private.train_customer(p_user);
+end $$;
+
+create or replace function public.train_admin_revoke(p_grant uuid)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  old public.train_grants;
+  new_row public.train_grants;
+begin
+  perform private.train_staff(true);
+  select * into old from train_grants where id = p_grant for update;
+  if old.id is null then
+    perform private.ac_fail(404, 'no_such_grant', 'That bundle isn''t there any more.');
+  end if;
+  if old.revoked_at is null then
+    update train_grants set revoked_at = now(), revoked_by = auth.uid() where id = p_grant returning * into new_row;
+    perform private.ac_audit('train.revoke', 'train_grant', p_grant::text, to_jsonb(old), to_jsonb(new_row));
+  end if;
+  return private.train_customer(old.user_id);
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- Who may call what
+-- -----------------------------------------------------------------------------
+do $$
+declare f record;
+begin
+  for f in select p.oid::regprocedure as sig, n.nspname, p.proname
+             from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+            where p.proname like 'train\_%' and n.nspname in ('public', 'private') loop
+    execute format('revoke all on function %s from public, anon, authenticated', f.sig);
+  end loop;
+end $$;
+grant execute on function public.train_home(date), public.train_level(text, int) to anon, authenticated;
+grant execute on function public.train_finish(text, int, jsonb, date), public.train_admin(text),
+                          public.train_admin_customer(uuid),
+                          public.train_admin_grant(uuid, text, int, boolean, text),
+                          public.train_admin_revoke(uuid) to authenticated;

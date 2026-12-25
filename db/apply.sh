@@ -1,6 +1,6 @@
 #!/bin/sh
 # Applies the database, in order, each file in its own transaction:
-#   schema.sql -> play.sql -> agents.sql -> platforms.sql -> academy.sql
+#   schema.sql -> play.sql -> agents.sql -> platforms.sql -> academy.sql -> train.sql -> train_content.sql
 # Every file is idempotent, so running this again is safe. psql's own
 # arguments pass straight through - a connection string or -h/-p/-U/-d:
 #
@@ -13,7 +13,7 @@
 # never go near a real Supabase project.
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
-for f in schema.sql play.sql agents.sql platforms.sql academy.sql; do
+for f in schema.sql play.sql agents.sql platforms.sql academy.sql train.sql train_content.sql; do
   echo "applying $f"
   PGOPTIONS="${PGOPTIONS:--c client_min_messages=warning}" \
     psql "$@" -X -q -v ON_ERROR_STOP=1 -1 -f "$here/$f" >/dev/null
