@@ -58,9 +58,13 @@ async def academy_tick(request: Request,
     except BadTick as e:
         log.warning("academy tick refused: %s", e)
         raise Refusal(401, "bad tick", code="bad_tick") from None
-    if not settings.ACADEMY_ENABLED:
-        return {"ok": True, "academy": "off"}
-    from academy import tick as academy_tick_runner
+    from academy import paystack, tick as academy_tick_runner
 
+    if not settings.ACADEMY_ENABLED:
+        # Closed, but Train's bundles may be on sale: their money still needs
+        # its sweeps.
+        if not paystack.enabled():
+            return {"ok": True, "academy": "off"}
+        return await run_in_threadpool(academy_tick_runner.run_tick, only=academy_tick_runner.MONEY_JOBS)
     return await run_in_threadpool(academy_tick_runner.run_tick)
 

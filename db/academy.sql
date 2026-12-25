@@ -2718,6 +2718,10 @@ begin
   if (v ->> 'amount')::bigint is distinct from p.charge_minor or (v ->> 'currency') is distinct from p.currency then
     perform private.ac_fail(409, 'amount_mismatch', 'The amount paid doesn''t match the lesson.');
   end if;
+  -- A Train bundle: no lesson, no escrow (db/train.sql).
+  if p.purpose = 'bundle' then
+    return private.train_settle(p.id, v);
+  end if;
 
   -- The money arrived: clearing and fees against the lesson's escrow (or the
   -- student's credit if there is no lesson to hold it for any more).
@@ -5558,6 +5562,14 @@ grant execute on function public.academy_set_staff_named(text, text, text, boole
 -- 'test' or 'live': Paystack's own `domain` for a payment (from verify), the
 -- API's key mode for a payout. Null: before week 8, or paid by credit.
 alter table public.payments add column if not exists mode text check (mode in ('test', 'live'));
+
+-- What was bought: a lesson, or a Train bundle (db/train.sql, train_orders).
+-- One payments table, so one settler, one webhook and one reconciliation.
+alter table public.payments add column if not exists purpose text not null default 'lesson'
+  check (purpose in ('lesson', 'bundle'));
+alter table public.payments drop constraint if exists payments_outcome_check;
+alter table public.payments add constraint payments_outcome_check
+  check (outcome in ('booked', 'slot_lost_credited', 'bundle'));
 alter table public.payouts  add column if not exists mode text check (mode in ('test', 'live'));
 
 -- The launch checklist (spec §11) for one country, for admins. Each item:

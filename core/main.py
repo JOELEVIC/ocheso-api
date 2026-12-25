@@ -60,6 +60,7 @@ app.include_router(platform.router)
 app.include_router(embed.router)
 app.include_router(internal.router)
 app.include_router(academy.router)
+app.include_router(academy.webhook)
 app.include_router(train.router)
 app.include_router(inbound.router)
 

@@ -50,6 +50,11 @@ def academy_on() -> None:
 router = APIRouter(prefix="/v1/academy", tags=["Academy"], dependencies=[Depends(academy_on)])
 
 
+# Paystack has one webhook for the whole account, and Train sells bundles while
+# the academy is closed, so this one route isn't behind the academy's switch.
+webhook = APIRouter(prefix="/v1/academy")
+
+
 def _data(response) -> object:
     return response.data
 
@@ -533,7 +538,7 @@ def admin_decide(lesson_id: UUID, body: DisputeDecision, db: UserDb):
     }).execute())
 
 
-@router.post("/paystack/webhook", include_in_schema=False)
+@webhook.post("/paystack/webhook", include_in_schema=False)
 async def paystack_webhook(request: Request):
     """Paystack's events (spec §4.2 step 3). The raw body's HMAC is checked
     first; a charge is then verified with Paystack before anything settles.

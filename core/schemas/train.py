@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -29,3 +29,19 @@ class GrantIn(BaseModel):
     # Every level at once, without passing the ones before.
     open_all: bool = False
     note: Optional[str] = Field(default=None, max_length=300)
+
+
+Country = Annotated[str, Field(pattern=r"^[A-Z]{2}$")]
+
+
+class BuyIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    bundle: str = Field(min_length=3, max_length=31)
+    days: Literal[30, 365]
+    # Staff only: try another country's shop.
+    country: Optional[Country] = None
+
+
+class ShopIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    on: bool

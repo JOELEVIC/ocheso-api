@@ -43,7 +43,7 @@ def ask(statement: str, who: str | None = None):
     if not ok:
         check(statement[:90], False, out)
         return {}
-    return json.loads(out) if out[:1] in "[{" else out
+    return json.loads(out) if out and out[0] in "[{" else out
 
 
 def denied(name: str, statement: str, who: str, says: str) -> None:
@@ -88,7 +88,7 @@ check("...and no plan, streak or staff", home["today"] is None and home["streak"
 check("a visitor plays level 1", len(ask("select train_level('shots', 1)", ANON)["items"]) == 6)
 denied("...not level 2", "select train_level('shots', 2)", ANON, "sign_in")
 denied("...and keeps nothing", finish(ANON, "shots", 1), ANON, "permission denied")
-for t in ("train_items", "train_grants", "train_runs", "train_plans", "train_bundles"):
+for t in ("train_items", "train_grants", "train_runs", "train_plans", "train_bundles", "train_orders", "train_prices"):
     for who in (ANON, FREE):
         denied(f"{t} can't be read directly", f"select * from {t}", who, "permission denied")
 denied("a player can't give themselves a bundle", f"insert into train_grants (user_id, bundle) values ('{FREE}', 'all')", FREE, "permission denied")
@@ -162,6 +162,100 @@ sql(f"update train_grants set starts_at = now() - interval '2 days', ends_at = n
 denied("an expired bundle closes too", "select train_level('mates', 4)", PAID, "needs_bundle")
 check("every change is in the audit log",
       sql("select count(*) filter (where action = 'train.grant') || ' ' || count(*) filter (where action = 'train.revoke') from private.academy_audit")[1] == "3 1")
+
+# Buying.
+BUYER = str(uuid.uuid4())
+sql(f"insert into auth.users (id, email) values ('{BUYER}', 'train_buyer@example.com');"
+    f"insert into profiles (id, username, display_name) values ('{BUYER}', 'train_buyer', 'Train buyer')"
+    f" on conflict (id) do update set username = excluded.username")
+
+
+def settle(ref: str, amount: int, fees: int = 2250, currency: str = "NGN") -> tuple[bool, str]:
+    v = json.dumps({"reference": ref, "verified": {"amount": amount, "currency": currency, "id": "9", "fees": fees,
+                                                    "channel": "card", "mode": "live"}})
+    return sql(f"select private.ac_settle_payment('{v}')")
+
+
+def days_left(who: str, bundle: str) -> str:
+    return sql(f"select round(extract(epoch from max(ends_at) - now()) / 86400) from train_grants "
+               f"where user_id = '{who}' and bundle = '{bundle}' and revoked_at is null")[1]
+
+
+def books(ref: str) -> dict:
+    return ask("select jsonb_object_agg(kind, n) from (select a.kind, sum(e.amount_minor) n from private.ledger_entries e "
+               "join private.ledger_accounts a on a.id = e.account_id join payments p on p.id = e.payment_id "
+               f"where p.reference = '{ref}' group by 1) x")
+
+
+shop = ask("select train_shop('NG')", ANON)
+check("Nigeria's prices", {(x["bundle"], x["days"]): x["amount_minor"] for x in shop["prices"]} == {
+    ("attack", 30): 150000, ("defence", 30): 150000, ("depth", 30): 150000, ("all", 30): 250000, ("all", 365): 2000000}
+      and shop["currency"] == "NGN" and not shop["on_sale"], shop)
+shop = ask("select train_shop('FR')", ANON)
+check("everywhere else sees dollars", shop["currency"] == "USD" and shop["country"] == "*"
+      and [x["amount_minor"] for x in shop["prices"]] == [500, 500, 500, 1000, 7200], shop)
+check("no country at all is everywhere else", ask("select train_shop(null)", ANON)["country"] == "*")
+denied("a visitor can't buy", "select train_buy('all', 30, 'NG')", ANON, "permission denied")
+denied("nobody buys before it is on sale", "select train_buy('all', 30, 'NG')", BUYER, "not_on_sale")
+denied("only an admin puts it on sale", "select train_admin_shop('NG', true)", SUPPORT, "staff_only")
+denied("dollars can't be put on sale", "select train_admin_shop('*', true)", ADMIN, "no_such_shop")
+check("an admin puts Nigeria on sale", ask("select train_admin_shop('NG', true)", ADMIN)["shops"][0]["on_sale"] is True)
+denied("not elsewhere", "select train_buy('all', 30, 'FR')", BUYER, "not_in_your_country")
+denied("...nor by naming the star", "select train_buy('all', 30, '*')", BUYER, "not_in_your_country")
+denied("a year of one bundle isn't sold", "select train_buy('attack', 365, 'NG')", BUYER, "no_such_offer")
+
+o = ask("select train_buy('attack', 30, 'NG')", BUYER)
+ref = o["reference"]
+check("an order carries our price", (o["charge_minor"], o["currency"], o["email"]) == (150000, "NGN", "train_buyer@example.com"), o)
+check("nothing opens before it is paid", ask(f"select train_payment('{ref}')", BUYER)["status"] == "initialized" and days_left(BUYER, "attack") == "")
+check("someone else can't see the order", ask(f"select train_payment('{ref}')", FREE) == "")
+ok, out = settle(ref, 100)
+check("a short payment is refused", not ok and "amount_mismatch" in out, out)
+ok, out = settle(ref, 150000, currency="GHS")
+check("so is the wrong currency", not ok and "amount_mismatch" in out, out)
+ok, out = settle(ref, 150000)
+check("paid: the bundle is theirs for 30 days", ok and days_left(BUYER, "attack") == "30", out)
+check("...and settling twice gives it once", json.loads(settle(ref, 150000)[1])["status"] == "already_settled" and days_left(BUYER, "attack") == "30")
+check("the books: money in, fee, revenue", books(ref) == {"provider_clearing": 147750, "provider_fees": 2250, "platform_revenue": -150000}, books(ref))
+o2 = ask("select train_buy('attack', 30, 'NG')", BUYER)
+settle(o2["reference"], 150000)
+check("buying early adds to the end", days_left(BUYER, "attack") == "60", days_left(BUYER, "attack"))
+sql("update academy_countries set vat_bps = 750 where code = 'NG'")
+o3 = ask("select train_buy('all', 365, 'NG')", BUYER)
+settle(o3["reference"], 2000000, fees=30000)
+sql("update academy_countries set vat_bps = 0 where code = 'NG'")
+check("every room for a year, VAT inside the price", days_left(BUYER, "all") == "365"
+      and books(o3["reference"]) == {"provider_clearing": 1970000, "provider_fees": 30000, "platform_revenue": -1860465, "vat_payable": -139535},
+      books(o3["reference"]))
+denied("nothing to buy when every room is theirs", "select train_buy('depth', 30, 'NG')", BUYER, "already_yours")
+check("...but more time is", "reference" in ask("select train_buy('all', 30, 'NG')", BUYER))
+
+c = ask(f"select train_admin_customer('{BUYER}')", SUPPORT)
+g = next(x for x in c["grants"] if x["bundle"] == "all")
+check("the console shows what was paid", g["source"] == "purchase" and g["paid"]["amount_minor"] == 2000000 and g["paid"]["refund"] is None, g)
+denied("support can't refund", f"select train_admin_refund('{g['id']}')", SUPPORT, "staff_only")
+r = ask(f"select train_admin_refund('{g['id']}')", ADMIN)
+check("a refund closes the pass", r["amount_minor"] == 2000000 and days_left(BUYER, "all") == "", r)
+check("...and asking again is the same refund", ask(f"select train_admin_refund('{g['id']}')", ADMIN)["refund_id"] == r["refund_id"])
+body = json.dumps({"refund_id": r["refund_id"], "provider_refund_id": "77"})
+sql(f"select private.ac_refund_started('{body}')")
+denied("once it is sent, not twice", f"select train_admin_refund('{g['id']}')", ADMIN, "already_refunded")
+sql("select private.ac_refund_result('" + json.dumps({"provider_refund_id": "77", "status": "processed"}) + "')")
+b = books(o3["reference"])
+check("refunded: the books keep only the fee", sql(f"select status from payments where reference = '{o3['reference']}'")[1] == "refunded"
+      and b == {"provider_clearing": -30000, "provider_fees": 30000, "platform_revenue": 0, "vat_payable": 0, "refunds_in_flight": 0}, b)
+gift = ask(f"select train_admin_grant('{BUYER}', 'depth')", ADMIN)["grants"]
+gift = next(x for x in gift if x["bundle"] == "depth")
+denied("a gift can't be refunded", f"select train_admin_refund('{gift['id']}')", ADMIN, "not_bought")
+denied("...or sold to its owner", "select train_buy('depth', 30, 'NG')", BUYER, "already_yours")
+shops = ask("select train_admin()", SUPPORT)["shops"]
+check("sales so far", (shops[0]["sold"], shops[0]["taken_minor"]) == (2, 300000), shops)
+for _ in range(6):
+    ask("select train_buy('defence', 30, 'NG')", BUYER)
+denied("ten tries an hour", "select train_buy('defence', 30, 'NG')", BUYER, "rate_limited")
+ask("select train_admin_shop('NG', false)", ADMIN)
+check("staff can try it while it is off", "reference" in ask("select train_buy('all', 30, 'NG')", ADMIN))
+check("the whole ledger still balances", sql("select coalesce(sum(amount_minor), 0) from private.ledger_entries")[1] == "0")
 
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)

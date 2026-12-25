@@ -9,6 +9,9 @@
 --   train_rooms     the seven rooms
 --   train_bundles   what can be sold or given: a named set of rooms
 --   train_grants    who holds a bundle, until when, and who gave it
+--   train_shops     where bundles are sold, in which currency, and whether now
+--   train_prices    what a bundle costs there, for 30 days or a year
+--   train_orders    what each bundle payment (public.payments) bought
 --   train_runs      every finished level, graded here
 --   train_plans     the three rooms chosen for someone's day
 --
@@ -89,6 +92,43 @@ create table if not exists public.train_grants (
 );
 create index if not exists train_grants_user on public.train_grants (user_id) where revoked_at is null;
 
+-- Prices (decided 25 Dec 2026). '*' is everywhere without a row of its own:
+-- the price is shown there, but nothing can be bought until that country has a
+-- payment provider. on_sale is the founder's switch (/train/admin), so
+-- applying this file again never touches it.
+create table if not exists public.train_shops (
+  country   text primary key check (country ~ '^([A-Z]{2}|\*)$'),
+  currency  text not null check (currency ~ '^[A-Z]{3}$'),
+  on_sale   boolean not null default false,
+  check (country <> '*' or not on_sale)
+);
+insert into public.train_shops (country, currency) values ('NG', 'NGN'), ('*', 'USD') on conflict do nothing;
+
+create table if not exists public.train_prices (
+  country       text not null references public.train_shops(country),
+  bundle        text not null references public.train_bundles(key),
+  days          int not null check (days in (30, 365)),
+  amount_minor  bigint not null check (amount_minor > 0),
+  primary key (country, bundle, days)
+);
+insert into public.train_prices (country, bundle, days, amount_minor) values
+  ('NG', 'attack', 30, 150000), ('NG', 'defence', 30, 150000), ('NG', 'depth', 30, 150000),
+  ('NG', 'all', 30, 250000), ('NG', 'all', 365, 2000000),
+  ('*', 'attack', 30, 500), ('*', 'defence', 30, 500), ('*', 'depth', 30, 500),
+  ('*', 'all', 30, 1000), ('*', 'all', 365, 7200)
+on conflict (country, bundle, days) do update set amount_minor = excluded.amount_minor;
+
+create table if not exists public.train_orders (
+  payment_id  uuid primary key references public.payments(id),
+  user_id     uuid not null references public.profiles(id),
+  bundle      text not null references public.train_bundles(key),
+  days        int not null check (days in (30, 365)),
+  grant_id    uuid references public.train_grants(id),
+  created_at  timestamptz not null default now()
+);
+create index if not exists train_orders_user on public.train_orders (user_id, created_at desc);
+create index if not exists train_orders_grant on public.train_orders (grant_id);
+
 create table if not exists public.train_runs (
   id       bigserial primary key,
   user_id  uuid not null references public.profiles(id) on delete cascade,
@@ -112,7 +152,8 @@ create table if not exists public.train_plans (
 do $$
 declare t text;
 begin
-  foreach t in array array['train_rooms', 'train_bundles', 'train_items', 'train_grants', 'train_runs', 'train_plans'] loop
+  foreach t in array array['train_rooms', 'train_bundles', 'train_items', 'train_grants', 'train_runs', 'train_plans',
+                          'train_shops', 'train_prices', 'train_orders'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('revoke all on public.%I from public, anon, authenticated', t);
   end loop;
@@ -317,7 +358,12 @@ returns jsonb language sql stable security definer set search_path = public, ext
                         'active', private.train_grant_active(g), 'open_all', g.open_all, 'source', g.source, 'note', g.note,
                         'created_at', g.created_at, 'ends_at', g.ends_at, 'revoked_at', g.revoked_at,
                         'granted_by', (select username from profiles where id = g.granted_by),
-                        'revoked_by', (select username from profiles where id = g.revoked_by))
+                        'revoked_by', (select username from profiles where id = g.revoked_by),
+                        'paid', (select jsonb_build_object('reference', p.reference, 'amount_minor', p.charge_minor,
+                                          'currency', p.currency, 'days', o.days, 'mode', p.mode,
+                                          'refund', (select f.status from private.academy_refunds f where f.payment_id = p.id
+                                                      order by f.created_at desc limit 1))
+                                   from train_orders o join payments p on p.id = o.payment_id where o.grant_id = g.id))
                         order by private.train_grant_active(g) desc, g.created_at desc)
                           from train_grants g join train_bundles b on b.key = g.bundle where g.user_id = p.id), '[]'::jsonb))
     from profiles p left join auth.users u on u.id = p.id
@@ -335,6 +381,13 @@ begin
     'can_change', private.academy_is('admin'),
     'bundles', (select jsonb_agg(jsonb_build_object('key', key, 'name', name, 'line', line, 'rooms', rooms) order by position)
                   from train_bundles where active),
+    'shops', (select jsonb_agg(jsonb_build_object('country', h.country, 'currency', h.currency, 'on_sale', h.on_sale,
+                       'sold', (select count(*) from train_orders o join payments p on p.id = o.payment_id
+                                 where p.country = h.country and p.mode = 'live' and p.status = 'success'),
+                       'taken_minor', (select coalesce(sum(p.charge_minor - p.refunded_minor), 0) from train_orders o
+                                         join payments p on p.id = o.payment_id
+                                        where p.country = h.country and p.mode = 'live' and p.paid_at is not null)))
+                from train_shops h where h.country <> '*'),
     -- Searching: by username or name from two letters, by email only in full
     -- up to the @, so a console search can't be used to browse addresses.
     'found', case when char_length(term) < 2 then '[]'::jsonb else coalesce((
@@ -418,6 +471,166 @@ begin
 end $$;
 
 -- -----------------------------------------------------------------------------
+-- Buying a bundle: a pass that ends by itself, never a subscription
+-- -----------------------------------------------------------------------------
+-- The price where someone is. Staff may look at any country's.
+create or replace function public.train_shop(p_country text default null)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select jsonb_build_object('country', h.country, 'currency', h.currency, 'on_sale', h.on_sale,
+    'staff', auth.uid() is not null and private.academy_is('support'),
+    'prices', (select jsonb_agg(jsonb_build_object('bundle', t.bundle, 'days', t.days, 'amount_minor', t.amount_minor)
+                                order by b.position, t.days)
+                 from train_prices t join train_bundles b on b.key = t.bundle where t.country = h.country and b.active))
+    from train_shops h
+   where h.country = p_country or h.country = '*'
+   order by h.country = '*' limit 1
+$$;
+
+-- A payment to start. Before a shop is on sale only staff get this far, to try
+-- it; the API adds that a test key sells to staff only.
+create or replace function public.train_buy(p_bundle text, p_days int, p_country text)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me    uuid := auth.uid();
+  shop  public.train_shops;
+  price bigint;
+  p     public.payments;
+begin
+  if me is null or not exists (select 1 from profiles where id = me and kind = 'account') then
+    perform private.ac_fail(401, 'sign_in', 'Sign in to buy a bundle.');
+  end if;
+  select * into shop from train_shops where country = p_country and country <> '*';
+  if shop.country is null then
+    perform private.ac_fail(409, 'not_in_your_country', 'Bundles can''t be bought in your country yet.');
+  end if;
+  if not shop.on_sale and not private.academy_is('support') then
+    perform private.ac_fail(409, 'not_on_sale', 'Bundles aren''t on sale yet.');
+  end if;
+  select t.amount_minor into price from train_prices t join train_bundles b on b.key = t.bundle and b.active
+   where t.country = shop.country and t.bundle = p_bundle and t.days = p_days;
+  if price is null then
+    perform private.ac_fail(400, 'no_such_offer', 'That bundle isn''t sold for that long.');
+  end if;
+  -- Nothing to sell when it is theirs with no end date, or when a wider
+  -- bundle already opens the same rooms.
+  if exists (select 1 from train_grants g join train_bundles h on h.key = g.bundle join train_bundles w on w.key = p_bundle
+              where g.user_id = me and private.train_grant_active(g)
+                and ((g.bundle = w.key and g.ends_at is null) or (g.bundle <> w.key and h.rooms @> w.rooms))) then
+    perform private.ac_fail(409, 'already_yours', 'Your bundle already opens these rooms.');
+  end if;
+  if (select count(*) from payments where payer_id = me and purpose = 'bundle' and created_at > now() - interval '1 hour') >= 10 then
+    perform private.ac_fail(429, 'rate_limited', 'That''s a lot of tries. Wait an hour, or write to us.');
+  end if;
+  insert into payments (reference, provider, country, payer_id, amount_minor, currency, charge_minor, purpose)
+  values ('OCH-' || upper(encode(extensions.gen_random_bytes(8), 'hex')), 'paystack', shop.country, me, price, shop.currency,
+          price, 'bundle')
+  returning * into p;
+  insert into train_orders (payment_id, user_id, bundle, days) values (p.id, me, p_bundle, p_days);
+  return jsonb_build_object('reference', p.reference, 'charge_minor', p.charge_minor, 'currency', p.currency,
+                            'bundle', p_bundle, 'payer_id', me, 'email', (select email from auth.users where id = me));
+end $$;
+
+-- An order as its buyer sees it: the page they come back to asks for this.
+create or replace function public.train_payment(p_reference text)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select jsonb_build_object('reference', p.reference, 'status', p.status, 'amount_minor', p.charge_minor,
+                            'currency', p.currency, 'bundle', o.bundle, 'name', b.name, 'days', o.days, 'ends_at', g.ends_at)
+    from payments p join train_orders o on o.payment_id = p.id join train_bundles b on b.key = o.bundle
+    left join train_grants g on g.id = o.grant_id
+   where p.reference = p_reference and p.payer_id = auth.uid()
+$$;
+
+-- Paystack confirmed it (private.ac_settle_payment, which holds the payment's
+-- row and has checked the amount). The money is revenue at once, and the pass
+-- runs from the end of the one they have, so buying early loses nothing.
+create or replace function private.train_settle(p_payment uuid, v jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  p    public.payments;
+  o    public.train_orders;
+  g    public.train_grants;
+  fee  bigint := greatest(coalesce((v ->> 'fees')::bigint, 0), 0);
+  vat  bigint;
+begin
+  select * into p from payments where id = p_payment;
+  select * into o from train_orders where payment_id = p_payment;
+  perform pg_advisory_xact_lock(hashtextextended('train-grant:' || o.user_id::text, 0));
+  select round(p.charge_minor * vat_bps / (10000.0 + vat_bps))::bigint into vat from academy_countries where code = p.country;
+  vat := coalesce(vat, 0);
+  update payments
+     set status = 'success', provider_tx_id = v ->> 'id', provider_fee_minor = fee, channel = v ->> 'channel',
+         paid_at = coalesce((v ->> 'paid_at')::timestamptz, now()), raw = v,
+         mode = case when v ->> 'mode' in ('test', 'live') then v ->> 'mode' end, outcome = 'bundle'
+   where id = p.id;
+  perform private.ac_post(p.currency, 'train bundle paid', jsonb_build_array(
+    jsonb_build_object('kind', 'provider_clearing', 'owner', null, 'amount', p.charge_minor - fee),
+    jsonb_build_object('kind', 'provider_fees', 'owner', null, 'amount', fee),
+    jsonb_build_object('kind', 'vat_payable', 'owner', null, 'amount', -vat),
+    jsonb_build_object('kind', 'platform_revenue', 'owner', null, 'amount', -(p.charge_minor - vat))), null, p.id);
+  insert into train_grants (user_id, bundle, ends_at, source)
+  select o.user_id, o.bundle, make_interval(days => o.days) + greatest(now(), coalesce(max(x.ends_at), now())), 'purchase'
+    from train_grants x where x.user_id = o.user_id and x.bundle = o.bundle and private.train_grant_active(x)
+  returning * into g;
+  update train_orders set grant_id = g.id where payment_id = p.id;
+  return jsonb_build_object('status', 'settled', 'reference', p.reference, 'outcome', 'bundle');
+end $$;
+
+-- Give the money back and close the pass. The API sends it to Paystack, whose
+-- answer settles it (private.ac_refund_result). Asking again while nothing
+-- was sent returns the same refund, so a failed send can be repeated.
+create or replace function public.train_admin_refund(p_grant uuid)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  g    public.train_grants;
+  p    public.payments;
+  r    private.academy_refunds;
+  vat  bigint;
+begin
+  perform private.train_staff(true);
+  select * into g from train_grants where id = p_grant for update;
+  select q.* into p from payments q join train_orders o on o.payment_id = q.id where o.grant_id = p_grant for update of q;
+  if p.id is null then
+    perform private.ac_fail(404, 'not_bought', 'That bundle wasn''t bought, so there is nothing to refund.');
+  end if;
+  select * into r from private.academy_refunds where payment_id = p.id order by created_at desc limit 1;
+  if r.id is null then
+    select coalesce(-sum(e.amount_minor), 0) into vat from private.ledger_entries e
+      join private.ledger_accounts a on a.id = e.account_id where e.payment_id = p.id and a.kind = 'vat_payable';
+    perform private.ac_post(p.currency, 'train bundle refund started', jsonb_build_array(
+      jsonb_build_object('kind', 'platform_revenue', 'owner', null, 'amount', p.charge_minor - vat),
+      jsonb_build_object('kind', 'vat_payable', 'owner', null, 'amount', vat),
+      jsonb_build_object('kind', 'refunds_in_flight', 'owner', null, 'amount', -p.charge_minor)), null, p.id);
+    update payments set refunded_minor = charge_minor where id = p.id;
+    insert into private.academy_refunds (payment_id, amount_minor, currency, requested_by)
+    values (p.id, p.charge_minor, p.currency, auth.uid()) returning * into r;
+    update train_grants set revoked_at = coalesce(revoked_at, now()), revoked_by = coalesce(revoked_by, auth.uid()) where id = g.id;
+    perform private.ac_audit('train.refund', 'train_grant', g.id::text, to_jsonb(g),
+                             jsonb_build_object('reference', p.reference, 'amount_minor', p.charge_minor));
+  elsif r.status <> 'pending' then
+    perform private.ac_fail(409, 'already_refunded', 'That refund is already on its way.');
+  end if;
+  return jsonb_build_object('refund_id', r.id, 'reference', p.reference, 'amount_minor', r.amount_minor, 'user_id', g.user_id);
+end $$;
+
+create or replace function public.train_admin_shop(p_country text, p_on boolean)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  old public.train_shops;
+begin
+  perform private.train_staff(true);
+  select * into old from train_shops where country = p_country and country <> '*' for update;
+  if old.country is null or p_on is null then
+    perform private.ac_fail(404, 'no_such_shop', 'Bundles can''t be sold there yet.');
+  end if;
+  update train_shops set on_sale = p_on where country = p_country;
+  if old.on_sale <> p_on then
+    perform private.ac_audit('train.shop', 'train_shop', p_country, jsonb_build_object('on_sale', old.on_sale),
+                             jsonb_build_object('on_sale', p_on));
+  end if;
+  return public.train_admin();
+end $$;
+
+-- -----------------------------------------------------------------------------
 -- Who may call what
 -- -----------------------------------------------------------------------------
 do $$
@@ -429,8 +642,9 @@ begin
     execute format('revoke all on function %s from public, anon, authenticated', f.sig);
   end loop;
 end $$;
-grant execute on function public.train_home(date), public.train_level(text, int) to anon, authenticated;
+grant execute on function public.train_home(date), public.train_level(text, int), public.train_shop(text) to anon, authenticated;
 grant execute on function public.train_finish(text, int, jsonb, date), public.train_admin(text),
                           public.train_admin_customer(uuid),
                           public.train_admin_grant(uuid, text, int, boolean, text),
-                          public.train_admin_revoke(uuid) to authenticated;
+                          public.train_admin_revoke(uuid), public.train_buy(text, int, text), public.train_payment(text),
+                          public.train_admin_refund(uuid), public.train_admin_shop(text, boolean) to authenticated;

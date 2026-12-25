@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from academy import links as rating_links
 from academy import money, paystack
@@ -24,9 +24,15 @@ log = logging.getLogger("ocheso.academy.tick")
 Call = Callable[[str, dict], Any]
 
 
-def run_tick(call: Call = academy_call, budget_s: float = 40.0, clock: Callable[[], float] = time.monotonic) -> dict:
+# What has to run whenever Paystack is on, even with the academy closed: open
+# payments, refunds, their emails, and the ledger's daily check.
+MONEY_JOBS = ("pending", "open", "mail", "audit")
+
+
+def run_tick(call: Call = academy_call, budget_s: float = 40.0, clock: Callable[[], float] = time.monotonic,
+             only: Optional[tuple[str, ...]] = None) -> dict:
     began = clock()
-    due = (call("ac-tick-due", {}) or {}).get("due") or []
+    due = [job for job in (call("ac-tick-due", {}) or {}).get("due") or [] if only is None or job in only]
     done: dict[str, Any] = {}
     for job in due:
         if clock() - began > budget_s:
