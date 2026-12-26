@@ -73,10 +73,10 @@ sql(f"insert into academy_staff (user_id, role) values ('{SUPPORT}', 'support'),
 check("every level of every room has its six positions",
       sql("select count(*) from train_rooms k, generate_series(1, k.levels) l where "
           "(select count(*) from train_items i where i.room = k.key and i.level = l) <> 6")[1] == "0"
-      and sql("select count(*) from train_items")[1] == "480")
-check("Blind Board has twenty levels, each other room ten",
+      and sql("select count(*) from train_items")[1] == "540")
+check("Blind Board has thirty levels, each other room ten",
       sql("select string_agg(key || levels, ' ' order by position) from train_rooms")[1]
-      == "shots10 mates10 safe10 replay10 holds10 endings10 blind20")
+      == "shots10 mates10 safe10 replay10 holds10 endings10 blind30")
 check("a slip is one of five moves, and not always the same one",
       sql("select min(key[1]) >= '0' and max(key[1]) <= '4' and count(distinct key[1]) >= 4 from train_items where room = 'replay'")[1] == "t")
 
@@ -88,7 +88,7 @@ check("...and no plan, streak or staff", home["today"] is None and home["streak"
 check("a visitor plays level 1", len(ask("select train_level('shots', 1)", ANON)["items"]) == 6)
 denied("...not level 2", "select train_level('shots', 2)", ANON, "sign_in")
 denied("...and keeps nothing", finish(ANON, "shots", 1), ANON, "permission denied")
-for t in ("train_items", "train_grants", "train_runs", "train_plans", "train_bundles", "train_orders", "train_prices"):
+for t in ("train_recalls", "train_items", "train_grants", "train_runs", "train_plans", "train_bundles", "train_orders", "train_prices"):
     for who in (ANON, FREE):
         denied(f"{t} can't be read directly", f"select * from {t}", who, "permission denied")
 denied("a player can't give themselves a bundle", f"insert into train_grants (user_id, bundle) values ('{FREE}', 'all')", FREE, "permission denied")
@@ -108,8 +108,39 @@ r = ask(finish(FREE, "shots", 3), FREE)
 check("after level 3 the bundle is what's missing", r["next"] == {"level": 4, "locked": "bundle"}, r)
 denied("level 4 needs a bundle", "select train_level('shots', 4)", FREE, "needs_bundle")
 denied("...to finish as well as to open", finish(FREE, "shots", 4), FREE, "needs_bundle")
-denied("Blind Board's level 20 exists, behind its bundle", "select train_level('blind', 20)", FREE, "needs_bundle")
+denied("Blind Board's level 30 exists, behind its bundle", "select train_level('blind', 30)", FREE, "needs_bundle")
 denied("there is no level 11 elsewhere", "select train_level('shots', 11)", FREE, "no_such_level")
+
+# Blind Board's answers, and how many of them may be wrong.
+def grade(level: int, ask_kind: str, change) -> str:
+    row = json.loads(sql(f"select to_jsonb(i) from train_items i where room = 'blind' and level = {level} "
+                         f"and payload #>> '{{asks,0,ask}}' = '{ask_kind}' order by pos limit 1")[1])
+    given = json.dumps(change(row["key"]))
+    return sql(f"select private.train_right(i, '{given}') from train_items i where id = '{row['id']}'")[1]
+
+
+check("a full rebuild is right", grade(1, "rebuild", lambda k: k) == "t")
+check("...in any order of placing it isn't, on the small ones: the page sorts", grade(1, "rebuild", lambda k: k[::-1]) == "f")
+check("a small rebuild allows no slip", grade(1, "rebuild", lambda k: k[:-1] + ["wqa1"]) == "f")
+check("a big one allows two", grade(6, "rebuild", lambda k: ["wqa1", "wqa2"] + k[2:]) == "t")
+check("...not three", grade(6, "rebuild", lambda k: ["wqa1", "wqa2", "wqa3"] + k[3:]) == "f")
+check("...and covering the board doesn't help", grade(6, "rebuild", lambda k: k + ["wqa1"]) == "f")
+check("the same piece twice counts once", grade(6, "rebuild", lambda k: [k[0]] * len(k)) == "f")
+check("a round of five squares allows one", grade(7, "colour", lambda k: ["none"] + k[1:]) == "t")
+check("...not two", grade(7, "colour", lambda k: ["none", "none"] + k[2:]) == "f")
+check("...and a missing answer is a wrong one", grade(7, "colour", lambda k: k[:3]) == "f")
+check("a question about a position allows none", grade(1, "gone", lambda k: ["none"]) == "f")
+check("no answer at all is wrong", grade(6, "rebuild", lambda k: "x") == "f")
+ask(finish(FREE, "blind", 1), FREE)
+check("Blind Board's levels open like the others", ask(finish(FREE, "blind", 2, right=4), FREE)["next"]["level"] == 3)
+
+# The memory test.
+denied("a visitor's test isn't kept", "select train_recall(null, 5)", ANON, "permission denied")
+ask("select train_recall(null, 7)", FREE)
+r = ask("select train_recall(null, 5)", FREE)
+check("the day keeps its best", (r["best"], r["today"], len(r["days"])) == (7, 7, 1), r)
+check("everyone has their own", ask("select train_recall()", PAID)["best"] is None)
+denied("thirty-three pieces is no board", "select train_recall(null, 33)", FREE, "invalid_pieces")
 
 # The day.
 home = ask("select train_home()", FREE)

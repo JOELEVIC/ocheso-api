@@ -23,14 +23,14 @@ from postgrest import APIError
 from academy import fapshi, money, paystack
 from config import settings
 from db import CallerDb, Refusal, UserDb
-from schemas.train import BuyIn, FinishIn, GrantIn, ShopIn
+from schemas.train import BuyIn, FinishIn, GrantIn, RecallIn, ShopIn
 
 log = logging.getLogger("ocheso.train")
 
 router = APIRouter(prefix="/v1/train", tags=["Train"])
 
 Room = Annotated[str, Path(pattern=r"^[a-z]{3,16}$")]
-Level = Annotated[int, Path(ge=1, le=20)]
+Level = Annotated[int, Path(ge=1, le=40)]
 
 
 @router.get("/home", summary="The rooms, your levels, today's plan, your bundles")
@@ -49,6 +49,16 @@ def finish(room: Room, level: Level, body: FinishIn, db: UserDb):
         "p_room": room, "p_level": level, "p_answers": body.answers,
         "p_day": body.day.isoformat() if body.day else None,
     }).execute().data
+
+
+@router.get("/recall", summary="The daily memory test: your best, and the last thirty days")
+def recall(db: UserDb, day: Optional[date] = None):
+    return db.rpc("train_recall", {"p_day": day.isoformat() if day else None}).execute().data
+
+
+@router.post("/recall", summary="Keep today's memory test")
+def keep_recall(body: RecallIn, db: UserDb):
+    return db.rpc("train_recall", {"p_day": body.day.isoformat() if body.day else None, "p_pieces": body.pieces}).execute().data
 
 
 # -----------------------------------------------------------------------------

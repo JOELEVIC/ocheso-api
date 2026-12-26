@@ -5,7 +5,7 @@
 -- for its staff roles (private.academy_is), its audit log (private.ac_audit) and
 -- its way of refusing (private.ac_fail: SQLSTATE OA + status, code as the HINT).
 --
---   train_items     the positions (db/train_content.sql, generated)
+--   train_items     the positions (db/train_content.sql and db/train_blind.sql, generated)
 --   train_rooms     the seven rooms
 --   train_bundles   what can be sold or given: a named set of rooms
 --   train_grants    who holds a bundle, until when, and who gave it
@@ -14,6 +14,7 @@
 --   train_orders    what each bundle payment (public.payments) bought
 --   train_runs      every finished level, graded here
 --   train_plans     the three rooms chosen for someone's day
+--   train_recalls   each day's best at the memory test (pieces put back)
 --
 -- Two locks, checked in this order by private.train_gate():
 --   1. the bundle: levels above train_free_levels() need an active grant for
@@ -38,10 +39,12 @@ insert into public.train_rooms (key, name, position) values
   ('shots', 'Shots', 1), ('mates', 'Mates', 2), ('safe', 'Safe or Slip', 3), ('replay', 'Spot the Slip', 4),
   ('holds', 'Hold On', 5), ('endings', 'Endings', 6), ('blind', 'Blind Board', 7)
 on conflict (key) do update set name = excluded.name, position = excluded.position;
--- How long each room is. Blind Board climbs further: from five pieces held in
--- mind to a whole game with no board (tools/build_train_content.py, BLIND).
-alter table public.train_rooms add column if not exists levels int not null default 10 check (levels between 1 and 20);
-update public.train_rooms set levels = 20 where key = 'blind' and levels <> 20;
+-- How long each room is. Blind Board climbs further: from four pieces held in
+-- mind to a whole game with no board (tools/build_blind_board.py, LEVELS).
+alter table public.train_rooms add column if not exists levels int not null default 10;
+alter table public.train_rooms drop constraint if exists train_rooms_levels_check;
+alter table public.train_rooms add constraint train_rooms_levels_check check (levels between 1 and 40);
+update public.train_rooms set levels = 30 where key = 'blind' and levels <> 30;
 create or replace function private.train_levels(p_room text)
 returns int language sql stable security definer set search_path = public, extensions as $$
   select levels from train_rooms where key = p_room
@@ -67,13 +70,15 @@ on conflict (key) do update set name = excluded.name, line = excluded.line, room
 create table if not exists public.train_items (
   id       text primary key,
   room     text not null references public.train_rooms(key),
-  level    int not null check (level between 1 and 20),
+  level    int not null,
   pos      int not null check (pos between 1 and 6),
   payload  jsonb not null,
   -- The answer, move by move (UCI), or for `replay` the index of the slip.
   key      text[] not null,
   unique (room, level, pos)
 );
+alter table public.train_items drop constraint if exists train_items_level_check;
+alter table public.train_items add constraint train_items_level_check check (level between 1 and 40);
 
 create table if not exists public.train_grants (
   id          uuid primary key default gen_random_uuid(),
@@ -168,10 +173,18 @@ create table if not exists public.train_plans (
   primary key (user_id, day)
 );
 
+-- The daily memory test: the most pieces put back without a slip that day.
+create table if not exists public.train_recalls (
+  user_id  uuid not null references public.profiles(id) on delete cascade,
+  day      date not null,
+  pieces   int not null check (pieces between 0 and 32),
+  primary key (user_id, day)
+);
+
 do $$
 declare t text;
 begin
-  foreach t in array array['train_rooms', 'train_bundles', 'train_items', 'train_grants', 'train_runs', 'train_plans',
+  foreach t in array array['train_recalls', 'train_rooms', 'train_bundles', 'train_items', 'train_grants', 'train_runs', 'train_plans',
                           'train_shops', 'train_prices', 'train_orders'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('revoke all on public.%I from public, anon, authenticated', t);
@@ -258,6 +271,23 @@ begin
                          from train_items i where i.room = p_room and i.level = p_level), '[]'::jsonb));
 end $$;
 
+-- Is this answer right? Moves must match the key exactly. A Blind Board round
+-- may allow a slip or two (payload.allow): so many questions, or so many pieces
+-- missing or misplaced when the board is rebuilt.
+create or replace function private.train_right(p_item public.train_items, p_answer jsonb)
+returns boolean language sql immutable as $$
+  select case
+    when jsonb_typeof(p_answer) is distinct from 'array' then false
+    when coalesce((p_item.payload ->> 'allow')::int, 0) = 0 then to_jsonb(p_item.key) = p_answer
+    when jsonb_array_length(p_answer) > cardinality(p_item.key) then false
+    when p_item.payload #>> '{asks,0,ask}' = 'rebuild' then
+      cardinality(p_item.key) - (select count(distinct a) from jsonb_array_elements_text(p_answer) a where a = any (p_item.key))
+        <= (p_item.payload ->> 'allow')::int
+    else (select count(*) from unnest(p_item.key) with ordinality k(v, i) where p_answer ->> (k.i - 1)::int is distinct from k.v)
+        <= (p_item.payload ->> 'allow')::int
+  end
+$$;
+
 -- p_answers: {"<item id>": ["e2e4", ...]}, every position of the level.
 create or replace function public.train_finish(p_room text, p_level int, p_answers jsonb, p_day date default null)
 returns jsonb language plpgsql security definer set search_path = public, extensions as $$
@@ -278,7 +308,7 @@ begin
   -- One person finishing at a time, so two tabs can't both be "first".
   perform pg_advisory_xact_lock(hashtextextended('train:' || me::text, 0));
   select count(*) into got from train_items i
-   where i.room = p_room and i.level = p_level and to_jsonb(i.key) = p_answers -> i.id;
+   where i.room = p_room and i.level = p_level and private.train_right(i, p_answers -> i.id);
   before := private.train_reached(me, p_room);
   insert into train_runs (user_id, room, level, score, passed, day)
   values (me, p_room, p_level, got, got >= private.train_pass(), private.train_day(p_day));
@@ -287,6 +317,30 @@ begin
     'first_pass', private.train_reached(me, p_room) > before,
     'next', case when p_level < private.train_levels(p_room) then jsonb_build_object(
               'level', p_level + 1, 'locked', private.train_gate(me, p_room, p_level + 1)) end);
+end $$;
+
+-- The memory test: keeps the day's best (p_pieces null: only look).
+create or replace function public.train_recall(p_day date default null, p_pieces int default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me uuid := auth.uid();
+  d  date := private.train_day(p_day);
+begin
+  if me is null then
+    perform private.ac_fail(401, 'sign_in', 'Sign in to keep your best on every device.');
+  end if;
+  if p_pieces is not null then
+    if p_pieces not between 0 and 32 then
+      perform private.ac_fail(400, 'invalid_pieces', 'That isn''t a number of pieces.');
+    end if;
+    insert into train_recalls (user_id, day, pieces) values (me, d, p_pieces)
+    on conflict (user_id, day) do update set pieces = greatest(train_recalls.pieces, excluded.pieces);
+  end if;
+  return jsonb_build_object(
+    'best', (select max(pieces) from train_recalls where user_id = me),
+    'today', (select pieces from train_recalls where user_id = me and day = d),
+    'days', coalesce((select jsonb_agg(jsonb_build_object('day', day, 'pieces', pieces) order by day)
+                        from (select * from train_recalls where user_id = me order by day desc limit 30) r), '[]'::jsonb));
 end $$;
 
 -- Everything the rooms page shows. For a visitor: the rooms, and level 1 open.
@@ -746,7 +800,7 @@ begin
   end loop;
 end $$;
 grant execute on function public.train_home(date), public.train_level(text, int), public.train_shop(text, boolean) to anon, authenticated;
-grant execute on function public.train_finish(text, int, jsonb, date), public.train_admin(text),
+grant execute on function public.train_finish(text, int, jsonb, date), public.train_recall(date, int), public.train_admin(text),
                           public.train_admin_customer(uuid),
                           public.train_admin_grant(uuid, text, int, boolean, text),
                           public.train_admin_revoke(uuid), public.train_buy(text, int, text), public.train_payment(text),

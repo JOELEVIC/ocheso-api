@@ -10,7 +10,8 @@ puzzles with their solutions and ratings, read through the Hugging Face copy
 own computer analysis, through lichess.org/api/games/export/_ids. No player
 names are kept: a position carries only its Lichess link.
 
-Every room gets LEVELS levels (blind: len(BLIND)) of PER_LEVEL positions, easiest first:
+Every room but Blind Board (tools/build_blind_board.py, run after this) gets
+LEVELS levels of PER_LEVEL positions, easiest first:
 
   shots    a winning tactic, several moves deep
   mates    checkmate, in 1 to 4; only lines whose last move is the ONLY mate,
@@ -19,7 +20,6 @@ Every room gets LEVELS levels (blind: len(BLIND)) of PER_LEVEL positions, easies
   holds    in trouble: the one move that saves it
   safe     two moves, one of them the blunder that was really played
   replay   five moves from a real game, one of them the slip
-  blind    seeing without looking, 20 levels in five stages (BLIND below)
 
 `safe` and `replay` rest on Lichess's stored analysis, so each is checked again
 here with a local Stockfish and dropped when the two disagree.
@@ -47,39 +47,6 @@ PAGES = 8
 HF = "https://datasets-server.huggingface.co/filter"
 GAMES = "https://lichess.org/api/games/export/_ids"
 OUT = Path(__file__).resolve().parent.parent / "db" / "train_content.sql"
-
-
-# Blind Board's climb. Each level turns one dial: what is still shown, and how
-# much has to happen in the head before the answer.
-#   hold    a few pieces: look, they vanish, play the winning move
-#   ahead   the board stays as it was; the moves come in notation
-#   carry   look, the pieces vanish, and then the moves come
-#   words   no pieces are ever shown, only a list of where they stand
-#   dark    a real game from move one, on an empty board
-# `lead` is how many half-moves are announced; `men` how many pieces. `short` levels open a
-# stage, so they take one-move answers where there are any.
-BLIND = [
-    dict(short=True, mode="hold", men=(4, 5), rating=(400, 1000)),
-    dict(mode="hold", men=(6, 7), rating=(400, 1200)),
-    dict(mode="hold", men=(8, 9), rating=(400, 1300)),
-    dict(short=True, mode="ahead", lead=(2, 2), men=(12, 32), rating=(400, 900)),
-    dict(mode="ahead", lead=(3, 3), men=(12, 32), rating=(500, 1100)),
-    dict(mode="ahead", lead=(5, 5), men=(12, 32), rating=(600, 1300)),
-    dict(mode="ahead", lead=(7, 7), men=(12, 32), rating=(700, 1500)),
-    dict(short=True, mode="carry", lead=(1, 1), men=(5, 9), rating=(400, 1300)),
-    dict(mode="carry", lead=(2, 2), men=(7, 11), rating=(400, 1400)),
-    dict(mode="carry", lead=(4, 4), men=(8, 13), rating=(400, 1500)),
-    dict(mode="carry", lead=(6, 6), men=(10, 16), rating=(400, 1700)),
-    dict(short=True, mode="words", men=(5, 6), rating=(400, 1500)),
-    dict(mode="words", men=(7, 7), rating=(400, 1600)),
-    dict(mode="words", men=(8, 9), rating=(400, 1700)),
-    dict(mode="words", men=(10, 12), rating=(500, 1900)),
-    dict(short=True, mode="dark", lead=(8, 14), men=(20, 32), rating=(400, 1700)),
-    dict(mode="dark", lead=(15, 18), men=(18, 32), rating=(400, 1700)),
-    dict(mode="dark", lead=(19, 22), men=(16, 32), rating=(400, 1800)),
-    dict(mode="dark", lead=(23, 27), men=(16, 32), rating=(400, 1900)),
-    dict(mode="dark", lead=(28, 34), men=(14, 32), rating=(500, 2100)),
-]
 
 
 def page_of(cache: Path, band: int, page: int) -> list[dict]:
@@ -190,80 +157,6 @@ def game_id(p: dict) -> str:
     return p["GameId"].split("/")[0].split("#")[0]
 
 
-def pick_blind(pool: dict[int, list[dict]], cache: Path) -> tuple[dict[int, list[dict]], set[str]]:
-    """Blind Board's levels, and the puzzles they use up."""
-    cands = []
-    for p in sorted((p for band in pool.values() for p in band), key=lambda p: (-p["NbPlays"], p["PuzzleId"])):
-        # Winning, short, and nothing to promote: the answer is two squares.
-        if (len(p["Moves"].split()) > 4 or any(len(m) > 4 for m in p["Moves"].split())
-                or not set(p["Themes"]) & {"mate", "crushing"}):
-            continue
-        item = line_item(p)
-        if item:
-            cands.append((p, item, pieces(item["payload"]["fen"])))
-
-    def fits(spec: dict, rating: int, men: int) -> bool:
-        return spec["rating"][0] <= rating <= spec["rating"][1] and spec["men"][0] <= men <= spec["men"][1]
-
-    led = [spec for spec in BLIND if "lead" in spec]
-    need: list[str] = []
-    for spec in led:
-        fit = [game_id(p) for p, _, men in cands if fits(spec, p["Rating"], men)
-               and (spec["mode"] != "dark" or spec["lead"][0] <= int(p["FEN"].split()[5]) * 2 <= spec["lead"][1] + 2)]
-        need += fit[:180]
-    stored = {g["id"]: g["moves"].split() for g in games(cache, sorted(set(need)), "blind")
-              if g.get("variant") == "standard" and not g.get("initialFen")}
-
-    def lead_of(p: dict, item: dict, spec: dict) -> dict | None:
-        """The real game's moves up to the puzzle, its last `lead` half-moves."""
-        b = chess.Board()
-        fens, ucis, sans = [b.fen()], [], []
-        for san in stored.get(game_id(p), []):
-            ucis.append(b.push_san(san).uci())
-            sans.append(san)
-            fens.append(b.fen())
-            if fens[-1].split(" ")[:2] == item["payload"]["fen"].split(" ")[:2]:
-                break
-        else:
-            return None
-        lo, hi = spec["lead"]
-        n = len(ucis) if spec["mode"] == "dark" else lo
-        if not lo <= n <= min(hi, len(ucis)):
-            return None
-        start = fens[len(ucis) - n]
-        # The answer must not be playable already: the moves have to matter.
-        if spec["mode"] != "dark":
-            was = chess.Board(start)
-            was.turn = chess.Board(item["payload"]["fen"]).turn
-            first = chess.Move.from_uci(item["key"][0])
-            now = chess.Board(item["payload"]["fen"])
-            if first in was.pseudo_legal_moves and was.piece_at(first.to_square) == now.piece_at(first.to_square):
-                return None
-        return {"start": start, "lead": ucis[len(ucis) - n:], "leadSan": sans[len(ucis) - n:]}
-
-    out: dict[int, list[dict]] = {}
-    used: set[str] = set()
-    # Scarcest first: the empty-board games, then few pieces.
-    for level in sorted(range(len(BLIND)), key=lambda n: (-["ahead", "hold", "carry", "words", "dark"].index(BLIND[n]["mode"]), n)):
-        spec = BLIND[level]
-        got: list[dict] = []
-        order = sorted(cands, key=lambda c: len(c[1]["key"])) if spec.get("short") else cands
-        for p, item, men in order:
-            if len(got) == PER_LEVEL:
-                break
-            if p["PuzzleId"] in used or not fits(spec, p["Rating"], men):
-                continue
-            extra = {"start": item["payload"]["fen"], "lead": [], "leadSan": []}
-            if "lead" in spec:
-                extra = lead_of(p, item, spec)
-                if not extra:
-                    continue
-            used.add(p["PuzzleId"])
-            got.append({**item, "payload": {"mode": spec["mode"], **extra, **item["payload"]}})
-        out[level] = sorted(got, key=lambda i: (len(i["payload"]["lead"]), len(i["key"]), i["rating"]))
-    return out, used
-
-
 def cp(a: dict) -> int | None:
     if "eval" in a:
         return max(-1000, min(1000, a["eval"]))
@@ -365,9 +258,7 @@ def main() -> None:
     random.seed("ocheso-train-1")
 
     pool = puzzles(args.cache)
-    blind, used = pick_blind(pool, args.cache)
-    rooms = pick_lines(pool, used)
-    rooms["blind"] = blind
+    rooms = pick_lines(pool, set())
     ids = sorted({game_id(p) for band in pool.values() for p in band})
     random.shuffle(ids)
     safe, replay = from_games(games(args.cache, ids[:3000]))
@@ -386,7 +277,7 @@ def main() -> None:
         rooms["replay"] = pick_games(replay, replay_ok, "replay")
 
     rows = []
-    for room in ("shots", "mates", "endings", "holds", "safe", "replay", "blind"):
+    for room in ("shots", "mates", "endings", "holds", "safe", "replay"):
         for level in range(len(rooms[room])):
             items = rooms[room][level]
             if len(items) != PER_LEVEL:
@@ -399,9 +290,9 @@ def main() -> None:
     OUT.write_text(
         "-- Generated by tools/build_train_content.py. Do not edit by hand.\n"
         "-- Positions from the Lichess open database (CC0, https://database.lichess.org).\n"
-        "-- Idempotent: replaces every position; people's results are kept (they name\n"
-        "-- a room and a level, not a position).\n"
-        "delete from public.train_items;\n"
+        "-- Idempotent: replaces every position but Blind Board's (db/train_blind.sql);\n"
+        "-- people's results are kept (they name a room and a level, not a position).\n"
+        "delete from public.train_items where room <> 'blind';\n"
         "insert into public.train_items (id, room, level, pos, payload, key) values\n"
         + ",\n".join(rows) + ";\n")
     print("wrote", OUT, len(rows), "positions,", OUT.stat().st_size // 1024, "KB")

@@ -8,15 +8,24 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-Move = Annotated[str, Field(min_length=1, max_length=5, pattern=r"^[a-h1-8qrbn0-9]+$")]
+# A move (e2e4), or one of Blind Board's answers: squares run together (c3f6), a
+# piece and its square (wkg1), a word (light).
+Move = Annotated[str, Field(min_length=1, max_length=16, pattern=r"^[a-z0-9]+$")]
 
 
 class FinishIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     # Every position of the level by its id, with the moves that were played.
-    answers: dict[Annotated[str, Field(max_length=40)], Annotated[list[Move], Field(max_length=12)]] = Field(
+    answers: dict[Annotated[str, Field(max_length=40)], Annotated[list[Move], Field(max_length=32)]] = Field(
         min_length=1, max_length=12)
     # The player's own calendar day, for the streak and the daily plan.
+    day: Optional[date] = None
+
+
+class RecallIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # The most pieces put back without a slip.
+    pieces: int = Field(ge=0, le=32)
     day: Optional[date] = None
 
 
