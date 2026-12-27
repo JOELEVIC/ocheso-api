@@ -15,7 +15,7 @@ import time
 from typing import Any, Callable, Optional
 
 from academy import links as rating_links
-from academy import fapshi, money, paystack
+from academy import fapshi, money, paylinks, paystack
 from config import settings
 from db import academy_call, system_call
 
@@ -24,9 +24,9 @@ log = logging.getLogger("ocheso.academy.tick")
 Call = Callable[[str, dict], Any]
 
 
-# What has to run whenever a payment provider is on, even with the academy closed: open
-# payments, refunds, their emails, and the ledger's daily check.
-MONEY_JOBS = ("pending", "open", "mail", "audit")
+# What has to run even with the academy closed: open payments, payment links,
+# refunds, their emails, and the ledger's daily check.
+MONEY_JOBS = ("pending", "open", "mail", "audit", "paylinks")
 
 
 def run_tick(call: Call = academy_call, budget_s: float = 40.0, clock: Callable[[], float] = time.monotonic,
@@ -63,6 +63,8 @@ def _run(job: str, call: Call) -> Any:
         return _open(call)
     if job == "mail":
         return _mail()
+    if job == "paylinks":
+        return paylinks.look(call)
     if job == "links":
         return _links(call)
     if job == "audit":

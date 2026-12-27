@@ -20,10 +20,10 @@ from fastapi import APIRouter, Path, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from postgrest import APIError
 
-from academy import fapshi, money, paystack
+from academy import fapshi, money, paylinks, paystack
 from config import settings
-from db import CallerDb, Refusal, UserDb
-from schemas.train import BuyIn, FinishIn, GrantIn, RecallIn, ShopIn
+from db import CallerDb, Refusal, UserDb, academy_call
+from schemas.train import BuyIn, FinishIn, GrantIn, PayLinkIn, PlaceIn, RecallIn, ShopIn
 
 log = logging.getLogger("ocheso.train")
 
@@ -77,7 +77,8 @@ def _shop(db, request: Request, asked: Optional[str]) -> dict:
     if asked and asked != shop["country"] and shop["staff"]:
         shop = db.rpc("train_shop", {"p_country": asked, "p_exact": True}).execute().data
     # A test key takes pretend money, so with one only staff can buy.
-    mode = _modes().get(shop["provider"], "off")
+    # A payment link needs no key, and always takes real money.
+    mode = "live" if shop.get("pay_by") == "link" else _modes().get(shop["provider"], "off")
     return {**shop, "can_buy": mode != "off" and (shop["staff"] or (shop["on_sale"] and mode == "live")),
             **({"mode": mode} if shop["staff"] else {})}
 
@@ -94,6 +95,9 @@ def buy(body: BuyIn, request: Request, db: UserDb):
         raise Refusal(409, "Bundles can't be bought here yet.", code="not_on_sale")
     order = db.rpc("train_buy", {"p_bundle": body.bundle, "p_days": body.days, "p_country": where["country"]}).execute().data
     back = f"{settings.SITE_URL}/train/bundles?ref={order['reference']}"
+    if order["provider"] == "fapshi_link":
+        # Our own page first: it holds the code to type at Fapshi, and waits.
+        return {"reference": order["reference"], "authorization_url": back}
     try:
         if order["provider"] == "fapshi":
             url = fapshi.initialize(
@@ -121,10 +125,16 @@ def payment(reference: str, db: UserDb):
         return found
 
     found = look()
+    if found.get("link"):
+        try:
+            paylinks.look(only=found["link"]["id"])
+        except APIError as e:
+            log.error("payment link %s: %s", found["link"]["id"], e.message)
+        return look()
     # `abandoned` too: someone who took over an hour may still have paid. And a
     # Fapshi page can be paid after a failed try.
     unsure = ("initialized", "abandoned", "failed") if found["provider"] == "fapshi" else ("initialized", "abandoned")
-    if found["status"] in unsure and money.PROVIDERS[found["provider"]].enabled():
+    if found["provider"] in money.PROVIDERS and found["status"] in unsure and money.PROVIDERS[found["provider"]].enabled():
         try:
             money.settle(reference, provider=found["provider"])
         except paystack.PaystackError as e:
@@ -154,6 +164,12 @@ async def fapshi_webhook(request: Request):
             log.warning("fapshi %s not verified: %s", ref, e.code)
         except APIError as e:
             log.error("fapshi %s refused: %s", ref, e.message)
+    elif not ref:
+        # Not an order of its checkout: perhaps a payment link. Look at once.
+        try:
+            await run_in_threadpool(paylinks.look)
+        except APIError as e:
+            log.error("payment links: %s", e.message)
     return {"ok": True}
 
 
@@ -185,7 +201,7 @@ def admin_refund(grant_id: UUID, db: UserDb):
     r = db.rpc("train_admin_refund", {"p_grant": str(grant_id)}).execute().data
     # Paystack sends the money back itself, and if it can't now the tick asks
     # again. Fapshi can't: someone sends it by hand, then calls refund-sent.
-    by_hand = r["provider"] == "fapshi"
+    by_hand = r["provider"] in ("fapshi", "fapshi_link")
     sent = not by_hand and money.send_refund(r)
     return {"sent": sent, "by_hand": by_hand,
             "customer": db.rpc("train_admin_customer", {"p_user": r["user_id"]}).execute().data}
@@ -204,10 +220,49 @@ def admin_shop(country: Annotated[str, Path(pattern=r"^([A-Z]{2}|\*)$")], body: 
             "p_prices": [p.model_dump() for p in body.prices] if body.prices is not None else None}).execute().data
     else:
         out = db.rpc("train_admin", {}).execute().data
+    if body.pay_by is not None:
+        out = db.rpc("train_admin_pay_by", {"p_country": country, "p_pay_by": body.pay_by}).execute().data
     if body.on is not None:
-        shop = next((s for s in out["shops"] if s["country"] == country), None)
-        if body.on and _modes().get(shop and shop["provider"], "off") != "live":
+        shop = next((s for s in out["shops"] if s["country"] == country), None) or {}
+        if body.on and shop.get("pay_by") == "link":
+            if not shop.get("links"):
+                raise Refusal(409, "Add a payment link first.", code="no_link")
+        elif body.on and _modes().get(shop.get("provider"), "off") != "live":
             raise Refusal(409, "Bundles can go on sale there once the API has the payment provider's live key.",
                           code="payments_unavailable")
         out = db.rpc("train_admin_shop", {"p_country": country, "p_on": body.on}).execute().data
     return {**out, "modes": _modes()}
+
+
+@router.post("/admin/shops/{country}/link", summary="The payment link for one price (admin)")
+def admin_pay_link(country: Annotated[str, Path(pattern=r"^[A-Z]{2}$")], body: PayLinkIn, db: UserDb):
+    """The link's page is read before anything is saved: a link for another
+    amount would take money no order is waiting for."""
+    page = None
+    # The database refuses anyone but an admin; asked first so nobody else can make us fetch pages.
+    if not db.rpc("train_admin", {}).execute().data["can_change"]:
+        raise Refusal(403, "Only an admin can change the payment links.", code="staff_only")
+    if body.url is not None:
+        try:
+            page = paylinks.read(paylinks.link_id(body.url))
+            paylinks.check_for(page, body.amount_minor)
+        except paystack.PaystackError as e:
+            raise Refusal(e.status, e.detail, code=e.code)
+    out = db.rpc("train_admin_pay_link", {"p_country": country, "p_amount": body.amount_minor,
+                                          "p_link": page and page.link_id}).execute().data
+    if page:
+        # What was paid before the link was added here is noted, never matched by name.
+        academy_call("ac-paylink-seen", page.body())
+        out = db.rpc("train_admin", {}).execute().data
+    return {**out, "modes": _modes()}
+
+
+@router.post("/admin/link-payments/{seen}", summary="Give a payment to its customer (admin)")
+def admin_place(seen: Annotated[int, Path(ge=1)], body: PlaceIn, db: UserDb):
+    out = db.rpc("train_admin_link_assign", {"p_seen": seen, "p_who": body.who, "p_bundle": body.bundle, "p_days": body.days}).execute().data
+    return {**out, "modes": _modes()}
+
+
+@router.delete("/admin/link-payments/{seen}", summary="A payment that wasn't for a bundle: off the list (admin)")
+def admin_dismiss(seen: Annotated[int, Path(ge=1)], db: UserDb):
+    return {**db.rpc("train_admin_link_dismiss", {"p_seen": seen}).execute().data, "modes": _modes()}

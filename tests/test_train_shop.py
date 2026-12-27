@@ -255,3 +255,140 @@ def test_the_tick_asks_fapshi_too(monkeypatch):
 
     assert tick.run_tick(call, only=tick.MONEY_JOBS)["done"]["pending"] == {"abandoned": 0, "checked": 1, "settled": 1}
     assert calls.count("ac-settle") == 1
+
+
+# --- Fapshi payment links --------------------------------------------------------------
+
+LINK_ID = "91816194"
+CODE = "OCHESO KTMPRW"
+
+
+def link_page(fixed=1000, payments=(), link=LINK_ID, key="donationDetails"):
+    """A link's page as pay.fapshi.com serves it: the data split over two script chunks."""
+    import json
+
+    data = "5:" + json.dumps(["$", "$L1f", None, {key: {
+        "donationId": link, "type": "Payment link", "minAmt": 500, **({"fixAmt": fixed} if fixed else {}), "organisation": "Ocheso </script> é",
+        "donationList": [{"amount": a, "received": g, "payerName": n, "dateInitiated": t, "dateConfirmed": t if g else None}
+                         for n, a, g, t in payments]}}]) + "\n"
+    chunks = [data[:90], data[90:]]
+    return "<html><script>self.__next_f.push([0])</script>" + "".join(
+        "<script>self.__next_f.push(" + json.dumps([1, c]).replace("</", "<\\/") + ")</script>" for c in chunks) + "</html>"
+
+
+def links_on(monkeypatch, html, status=200):
+    import httpx
+
+    from academy import paylinks
+
+    seen: list = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(status, text=html)
+
+    monkeypatch.setattr(paylinks, "TRANSPORT", httpx.MockTransport(handler))
+    return seen
+
+
+def test_reading_a_links_page():
+    from academy import paylinks
+
+    page = paylinks.parse(link_page(payments=[(CODE, 1000, 970, "12/26/2026, 10:08:46 PM"), ("Not yet", 1000, 0, "12/26/2026, 10:09:00 PM")]), LINK_ID)
+    assert page.fixed_minor == 100000 and page.title == "Ocheso </script> é"
+    assert page.payments == [{"name": CODE, "amount_minor": 100000, "received_minor": 97000, "at": "12/26/2026, 10:08:46 PM"}]
+    assert paylinks.parse(link_page(fixed=None), LINK_ID).fixed_minor is None
+    for bad in ("", "<html></html>", link_page(link="11111111"), link_page(key="linkDetails"), link_page(payments=[(CODE, "1000", 970, "x")])):
+        with pytest.raises(ValueError):
+            paylinks.parse(bad, LINK_ID)
+
+
+def test_only_fapshis_links_are_taken():
+    from academy import paylinks
+
+    for good in (f"https://pay.fapshi.com/{LINK_ID}", f" pay.fapshi.com/{LINK_ID}/ ", f"http://pay.fapshi.com/en/{LINK_ID}?x=1"):
+        assert paylinks.link_id(good) == LINK_ID
+    for bad in (LINK_ID, f"https://pay.fapshi.com.evil.com/{LINK_ID}", f"https://evil.com/pay.fapshi.com/{LINK_ID}",
+                f"https://pay.fapshi.com@evil.com/{LINK_ID}", "https://pay.fapshi.com/../x", "https://checkout.fapshi.com/link/12345678"):
+        with pytest.raises(paylinks.ProviderError):
+            paylinks.link_id(bad)
+
+
+def test_buying_by_link_goes_to_our_own_page_without_any_key(monkeypatch):
+    fapshi_on(monkeypatch, {})
+    keys(monkeypatch, "off")
+    install(monkeypatch, {"train_shop": {**CM_SHOP, "pay_by": "link"}, "train_buy": {"reference": REF, "provider": "fapshi_link"}})
+    assert client.get("/v1/train/shop", headers=CM).json()["can_buy"] is True
+    r = client.post("/v1/train/buy", headers=CM, json={"bundle": "all", "days": 30}).json()
+    assert r["authorization_url"].endswith(f"/train/bundles?ref={REF}")
+    install(monkeypatch, {"train_shop": {**CM_SHOP, "pay_by": "link", "on_sale": False}})
+    assert client.get("/v1/train/shop", headers=CM).json()["can_buy"] is False
+
+
+def test_waiting_on_a_link_reads_it(monkeypatch):
+    hits = links_on(monkeypatch, link_page(payments=[(CODE, 1000, 970, "t")]))
+    paid = {"n": False}
+
+    def call(p):
+        kind = __import__("json").loads(p["p_payload"])["kind"]
+        if kind == "ac-paylink-due":
+            return {"links": [LINK_ID]}
+        paid["n"] = True
+        return {"opened": [REF], "loose": 0}
+
+    log = install(monkeypatch, {"academy_call": call, "train_payment": lambda p: {
+        "reference": REF, "provider": "fapshi_link", "status": "success" if paid["n"] else "initialized",
+        "link": None if paid["n"] else {"id": LINK_ID, "url": "x", "code": CODE}}})
+    assert client.get(f"/v1/train/payments/{REF}", headers=AUTH).json()["status"] == "success"
+    assert hits == [f"https://pay.fapshi.com/{LINK_ID}"]
+    due, seen = signed_calls(log)
+    assert due["link_id"] == LINK_ID and seen["payments"][0]["name"] == CODE
+    # Paid: nothing left to read.
+    assert client.get(f"/v1/train/payments/{REF}", headers=AUTH).status_code == 200 and len(hits) == 1
+
+
+@pytest.mark.parametrize("html,status,problem", [("<html>new design</html>", 200, "link_unreadable"), ("", 500, "provider_refused")])
+def test_a_page_that_cant_be_read_is_reported_and_opens_nothing(monkeypatch, html, status, problem):
+    from academy import tick
+
+    links_on(monkeypatch, html, status)
+    calls: list = []
+
+    def call(kind, body):
+        calls.append((kind, body))
+        return {"ac-tick-due": {"due": ["paylinks"]}, "ac-paylink-due": {"links": [LINK_ID]}}.get(kind, {})
+
+    done = tick.run_tick(call, only=tick.MONEY_JOBS)["done"]["paylinks"]
+    assert done == {"read": 0, "failed": 1, "opened": [], "loose": 0}
+    assert calls[-1] == ("ac-paylink-seen", {"link_id": LINK_ID, "problem": problem})
+
+
+def test_setting_a_link(monkeypatch):
+    keys(monkeypatch, "off")
+    hits = links_on(monkeypatch, link_page())
+    con = {"can_change": True, "shops": [{"country": "CM", "provider": "fapshi", "pay_by": "link", "links": [{}]}]}
+    log = install(monkeypatch, {"train_admin": con, "train_admin_pay_link": con, "academy_call": {}, "train_admin_pay_by": con, "train_admin_shop": con})
+    url = "/v1/train/admin/shops/CM/link"
+    good = {"amount_minor": 100000, "url": f"https://pay.fapshi.com/{LINK_ID}"}
+    assert client.post(url, headers=AUTH, json=good).status_code == 200
+    assert ("rpc", "user-jwt", "train_admin_pay_link", {"p_country": "CM", "p_amount": 100000, "p_link": LINK_ID}) in log
+    assert signed_calls(log)[0]["kind"] == "ac-paylink-seen"
+    saved = len(log)
+    wrong = client.post(url, headers=AUTH, json={**good, "amount_minor": 200000})
+    assert wrong.status_code == 409 and "1,000 FCFA" in wrong.json()["detail"]
+    assert client.post(url, headers=AUTH, json={**good, "url": "https://evil.com/12345678"}).status_code == 400
+    assert not any(c[2] == "train_admin_pay_link" for c in log[saved:]) and len(hits) == 2
+    assert client.post(url, headers=AUTH, json={"amount_minor": 100000}).status_code == 200 and len(hits) == 2
+    # Links need no key to go on sale, but they do need a link.
+    assert client.post("/v1/train/admin/shops/CM", headers=AUTH, json={"pay_by": "link", "on": True}).status_code == 200
+    con["shops"][0]["links"] = []
+    assert client.post("/v1/train/admin/shops/CM", headers=AUTH, json={"on": True}).json()["code"] == "no_link"
+    con["can_change"] = False
+    assert client.post(url, headers=AUTH, json=good).status_code == 403 and len(hits) == 2
+
+
+def test_fapshis_notice_without_our_reference_looks_at_the_links(monkeypatch):
+    fapshi_on(monkeypatch, {})
+    log = install(monkeypatch, {"academy_call": {"links": []}})
+    assert client.post("/v1/train/fapshi/webhook", json={"transId": "x"}, headers={"x-wh-secret": "whsec"}).json() == {"ok": True}
+    assert [c["kind"] for c in signed_calls(log)] == ["ac-paylink-due"]

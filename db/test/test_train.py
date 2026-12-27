@@ -342,6 +342,101 @@ check("the tick asks Fapshi about open and failed links, not dead or new ones",
       old[0] in t["fapshi"] and old[1] not in t["fapshi"] and old[2] not in t["fapshi"] and not set(old) & set(t["verify"]), t)
 check("a link past its day is abandoned", sql(f"select status from payments where reference = '{old[1]}'")[1] == "abandoned")
 check("staff can try it while it is off", "reference" in ask("select train_buy('all', 30, 'NG')", ADMIN))
+# Payment links: Fapshi's own pages, watched for payments.
+def seen(link: str, *paid, first=False, **over) -> dict:
+    body = {"link_id": link, "title": "Ocheso", "fixed_minor": 100000, **over,
+            "payments": [{"name": n, "amount_minor": a, "received_minor": a * 97 // 100, "at": t} for n, a, t in paid]}
+    return json.loads(sql("select private.train_paylink_seen($j$" + json.dumps(body) + "$j$)")[1])
+
+
+def person(tag: str, name: str) -> str:
+    who = str(uuid.uuid4())
+    sql(f"insert into auth.users (id, email) values ('{who}', '{tag}@example.com');"
+        f"insert into profiles (id, username, display_name) values ('{who}', '{tag}', '{name}')"
+        f" on conflict (id) do update set username = excluded.username, display_name = excluded.display_name")
+    return who
+
+
+def cm() -> dict:
+    return next(x for x in ask("select train_admin()", ADMIN)["shops"] if x["country"] == "CM")
+
+
+def pay(ref: str, who: str) -> dict:
+    return ask(f"select train_payment('{ref}')", who)
+
+
+LK, LK2 = "91816194", "91816195"
+JOEL, AMA, AMA2, WALK = person("link_joel", "Joël Egbe"), person("link_ama", "Ama Ngu"), person("link_ama2", "Ngu Ama"), person("link_walk", "Someone Else")
+ask(f"select train_admin_pricing('CM', {prices([('attack', 30, 100000), ('defence', 30, 100000), ('all', 30, 200000)])})", ADMIN)
+denied("support can't switch how people pay", "select train_admin_pay_by('CM', 'link')", SUPPORT, "staff_only")
+denied("nor set a link", f"select train_admin_pay_link('CM', 100000, '{LK}')", SUPPORT, "staff_only")
+denied("Paystack's shop has no links", "select train_admin_pay_by('NG', 'link')", ADMIN, "no_such_shop")
+denied("a link needs a price", f"select train_admin_pay_link('CM', 123400, '{LK}')", ADMIN, "no_such_price")
+denied("only a link's number", "select train_admin_pay_link('CM', 100000, 'https://evil.com')", ADMIN, "bad_link")
+ask(f"select train_admin_pay_link('CM', 100000, '{LK}')", ADMIN)
+ask("select train_admin_pay_by('CM', 'link')", ADMIN)
+shop = ask("select train_shop('CM')", ANON)
+check("only prices with a link can be paid", shop["pay_by"] == "link" and {x["bundle"]: x["payable"] for x in shop["prices"]} == {"attack": True, "defence": True, "all": False}, shop)
+denied("...and the rest say so", "select train_buy('all', 30, 'CM')", JOEL, "no_link")
+r = seen(LK, ("Old Customer", 100000, "t0"), ("Joel Egbe", 100000, "t0"))
+check("what was paid before the link was added is nobody's", r == {"opened": [], "loose": 0} and cm()["loose"] == [], r)
+
+o = ask("select train_buy('attack', 30, 'CM')", JOEL)
+again = ask("select train_buy('attack', 30, 'CM')", JOEL)
+check("asking again gives the same order", o["provider"] == "fapshi_link" and again["reference"] == o["reference"], (o, again))
+link = pay(o["reference"], JOEL)["link"]
+check("the order says where to pay and what to type", link["url"] == f"https://pay.fapshi.com/{LK}" and len(link["code"]) == 13, link)
+check("nobody else can see it", pay(o["reference"], AMA) in ("", {}, None))
+check("the old payment under the same name isn't used for it", seen(LK, ("Old Customer", 100000, "t0"), ("Joel Egbe", 100000, "t0"))["opened"] == [])
+typed = link["code"].lower().replace(" ", "-")
+r = seen(LK, (f"joel {typed}", 100000, "t1"), ("Joel Egbe", 100000, "t0"))
+check("the code opens the bundle, however it is typed", r["opened"] == [o["reference"]] and days_left(JOEL, "attack") == "30", r)
+check("...and the page has nothing left to show", pay(o["reference"], JOEL)["status"] == "success" and pay(o["reference"], JOEL)["link"] is None)
+check("what Fapshi kept is a fee", books(o["reference"]) == {"provider_clearing": 97000, "provider_fees": 3000, "platform_revenue": -100000}, books(o["reference"]))
+seen(LK, (f"joel {typed}", 100000, "t1"))
+check("reading it again changes nothing", days_left(JOEL, "attack") == "30")
+r = seen(LK, (f"joel {typed}", 100000, "t2"))
+check("paying twice on one code waits for staff, who see whose it is", r == {"opened": [], "loose": 1} and cm()["loose"][0]["maybe"][0]["username"] == "link_joel", cm()["loose"])
+twice = cm()["loose"][0]["id"]
+denied("support can't place a payment", f"select train_admin_link_assign({twice}, 'link_joel', 'attack', 30)", SUPPORT, "staff_only")
+denied("nobody by that name", f"select train_admin_link_assign({twice}, 'nobody_here', 'attack', 30)", ADMIN, "no_such_account")
+ask(f"select train_admin_link_assign({twice}, 'LINK_JOEL@example.com', 'attack', 30)", ADMIN)
+check("placed by hand: thirty more days", days_left(JOEL, "attack") == "60" and cm()["loose"] == [], days_left(JOEL, "attack"))
+denied("...once", f"select train_admin_link_assign({twice}, 'link_joel', 'attack', 30)", ADMIN, "already_placed")
+
+a1 = ask("select train_buy('attack', 30, 'CM')", AMA)["reference"]
+r = seen(LK, ("NGU  Áma", 100000, "t3"))
+check("their own name works too, in any order", r["opened"] == [a1], r)
+a2 = [ask("select train_buy('defence', 30, 'CM')", w)["reference"] for w in (AMA, AMA2)]
+r = seen(LK, ("Ama Ngu", 100000, "t4"))
+check("two waiting under one name: nobody guesses", r == {"opened": [], "loose": 1} and len(cm()["loose"][0]["maybe"]) == 2, r)
+ask(f"select train_admin_link_assign({cm()['loose'][0]['id']}, 'link_ama2', 'defence', 30)", ADMIN)
+check("placing it closes their waiting order", pay(a2[1], AMA2)["status"] == "success" and pay(a2[0], AMA)["status"] == "initialized")
+
+w = ask("select train_buy('attack', 30, 'CM')", WALK)["reference"]
+code = pay(w, WALK)["link"]["code"]
+r = seen(LK, (code, 50000, "t5"))
+check("too little money opens nothing", r == {"opened": [], "loose": 1} and pay(w, WALK)["status"] == "initialized", r)
+ask(f"select train_admin_link_dismiss({cm()['loose'][0]['id']})", ADMIN)
+check("...and can be taken off the list", cm()["loose"] == [])
+ask(f"select train_admin_pay_link('CM', 100000, '{LK2}')", ADMIN)
+check("changing the link leaves a waiting order on the old one", pay(w, WALK)["link"]["id"] == LK)
+sql(f"update train_pay_pages set checked_at = null; update payments set status = 'abandoned' where reference = '{w}'")
+due = json.loads(sql("select private.train_paylink_due('{}')")[1])["links"]
+check("both links are read, not at every knock", sorted(due) == [LK, LK2] and json.loads(sql("select private.train_paylink_due('{}')")[1])["links"] == [], due)
+check("...nor for each person waiting", json.loads(sql("select private.train_paylink_due('{\"link_id\": \"" + LK + "\"}')")[1])["links"] == [])
+json.loads(sql("select private.train_paylink_seen('{\"link_id\": \"" + LK + "\", \"problem\": \"link_unreadable\"}')")[1])
+check("trouble reading is told", pay(w, WALK)["link"]["trouble"] is True)
+r = seen(LK, (code, 100000, "t6"))
+check("paid late on the old link still opens", r["opened"] == [w] and days_left(WALK, "attack") == "30", r)
+g = ask(f"select train_admin_customer('{WALK}')", SUPPORT)["grants"][0]
+r = ask(f"select train_admin_refund('{g['id']}')", ADMIN)
+ask(f"select train_admin_refund_sent('{g['id']}')", ADMIN)
+check("a link payment is refunded by hand", r["provider"] == "fapshi_link" and books(w)["provider_clearing"] == -3000, books(w))
+denied("customers can't call the settling", "select private.train_link_settle(1, gen_random_uuid())", JOEL, "permission denied")
+denied("nor read the payments", "select * from train_link_payments", JOEL, "permission denied")
+ask("select train_admin_pay_by('CM', 'checkout')", ADMIN)
+check("back to the checkout, the links kept", ask("select train_buy('all', 30, 'CM')", JOEL)["provider"] == "fapshi" and cm()["links"][0]["url"].endswith(LK2))
 check("the whole ledger still balances", sql("select coalesce(sum(amount_minor), 0) from private.ledger_entries")[1] == "0")
 
 print(f"\n{sum(results)}/{len(results)} passed")

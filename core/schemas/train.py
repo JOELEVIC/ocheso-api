@@ -65,3 +65,20 @@ class ShopIn(BaseModel):
     prices: Optional[list[PriceIn]] = Field(default=None, min_length=1, max_length=20)
     shown: Optional[bool] = None
     default: Optional[Literal[True]] = None
+    # How people pay: Fapshi's checkout, or payment links.
+    pay_by: Optional[Literal["checkout", "link"]] = None
+
+
+class PayLinkIn(BaseModel):
+    """The payment link for one price; None takes it away."""
+    model_config = ConfigDict(extra="forbid")
+    amount_minor: int = Field(ge=10_000, le=1_000_000_000)
+    url: Optional[str] = Field(default=None, min_length=8, max_length=300)
+
+
+class PlaceIn(BaseModel):
+    """Whose a payment was, and what it bought."""
+    model_config = ConfigDict(extra="forbid")
+    who: str = Field(min_length=2, max_length=200)
+    bundle: str = Field(min_length=3, max_length=31)
+    days: Literal[30, 365]

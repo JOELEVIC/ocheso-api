@@ -2707,7 +2707,7 @@ declare
 begin
   select * into p from payments where reference = body ->> 'reference' for update;
   -- Only the provider the payment was started with can settle it.
-  if p.id is null or p.provider not in ('paystack', 'fapshi')
+  if p.id is null or p.provider not in ('paystack', 'fapshi', 'fapshi_link')
      or p.provider <> coalesce(body ->> 'provider', 'paystack') then
     perform private.ac_fail(404, 'not_found', 'No such payment.');
   end if;
@@ -3704,7 +3704,7 @@ declare
 begin
   update payments set status = 'abandoned'
    where status = 'initialized'
-     and created_at < now() - case provider when 'fapshi' then interval '25 hours' else interval '60 minutes' end;
+     and created_at < now() - case when provider in ('fapshi', 'fapshi_link') then interval '25 hours' else interval '60 minutes' end;
   get diagnostics n = row_count;
   return jsonb_build_object('abandoned', n, 'verify', coalesce((
     select jsonb_agg(reference) from (
@@ -3788,7 +3788,7 @@ create or replace function private.ac_tick_due(body jsonb)
 returns jsonb language plpgsql security definer set search_path = public, extensions as $$
 declare
   cadence constant jsonb := '{"holds": 60, "complete": 600, "release": 600, "reminders": 600, "pending": 300,
-                            "open": 300, "mail": 60, "audit": 86400, "goals": 3600, "links": 600}';
+                            "open": 300, "mail": 60, "audit": 86400, "goals": 3600, "links": 600, "paylinks": 60}';
   k     text;
   due   text[] := '{}';
   last  timestamptz;
@@ -3797,7 +3797,7 @@ declare
 begin
   -- In this order: a lesson completed now can be released in the same tick,
   -- and payouts (below) come after both.
-  for k in select unnest(array['holds', 'pending', 'complete', 'release', 'reminders', 'goals', 'open', 'mail', 'audit', 'links']) loop
+  for k in select unnest(array['holds', 'pending', 'complete', 'release', 'reminders', 'goals', 'open', 'mail', 'audit', 'links', 'paylinks']) loop
     insert into private.academy_jobs (name) values (k) on conflict do nothing;
     select last_run into last from private.academy_jobs where name = k for update;
     if last is null or last <= now() - make_interval(secs => (cadence ->> k)::int - 5) then
@@ -5581,10 +5581,11 @@ alter table public.payments add column if not exists mode text check (mode in ('
 -- One payments table, so one settler, one webhook and one reconciliation.
 alter table public.payments add column if not exists purpose text not null default 'lesson'
   check (purpose in ('lesson', 'bundle'));
--- Fapshi: MTN MoMo and Orange Money in Cameroon (Train bundles only).
+-- Fapshi: MTN MoMo and Orange Money in Cameroon (Train bundles only), through
+-- its checkout (fapshi) or a payment link made in its dashboard (fapshi_link).
 alter table public.payments drop constraint if exists payments_provider_check;
 alter table public.payments add constraint payments_provider_check
-  check (provider in ('paystack', 'fapshi', 'credit'));
+  check (provider in ('paystack', 'fapshi', 'fapshi_link', 'credit'));
 alter table public.payments drop constraint if exists payments_outcome_check;
 alter table public.payments add constraint payments_outcome_check
   check (outcome in ('booked', 'slot_lost_credited', 'bundle'));
@@ -5711,7 +5712,8 @@ begin
                                      'ac-refund-started', 'ac-refund-result', 'ac-payout-account', 'ac-payout-build',
                                      'ac-payout-claim', 'ac-payout-sent', 'ac-payout-result', 'ac-tick-reminders',
                                      'ac-tick-pending', 'ac-tick-open', 'ac-tick-audit', 'ac-tick-due',
-                                     'ac-tick-goals', 'ac-tick-purge', 'ac-tick-links']) then
+                                     'ac-tick-goals', 'ac-tick-purge', 'ac-tick-links',
+                                     'ac-paylink-due', 'ac-paylink-seen']) then
     raise exception 'that request is for something else' using errcode = '28000';
   end if;
   case k
@@ -5765,6 +5767,11 @@ begin
       return private.ac_tick_goals(body);
     when 'ac-tick-links' then
       return private.ac_tick_links(body);
+    -- Payment links for Train bundles (db/train.sql).
+    when 'ac-paylink-due' then
+      return private.train_paylink_due(body);
+    when 'ac-paylink-seen' then
+      return private.train_paylink_seen(body);
   end case;
 end $$;
 

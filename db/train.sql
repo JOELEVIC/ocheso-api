@@ -153,6 +153,48 @@ create table if not exists public.train_orders (
 create index if not exists train_orders_user on public.train_orders (user_id, created_at desc);
 create index if not exists train_orders_grant on public.train_orders (grant_id);
 
+-- Payment links made in Fapshi's dashboard, instead of its checkout. A link
+-- knows nothing of our orders, so each order gets a code of six consonants,
+-- which the payer types as their name: Fapshi shows it beside the payment.
+-- pay_by is the founder's switch; both ways of paying stay set up.
+alter table public.train_shops add column if not exists pay_by text not null default 'checkout' check (pay_by in ('checkout', 'link'));
+alter table public.train_orders add column if not exists code text check (code ~ '^[B-DF-HJ-NP-TV-XZ]{6}$');
+alter table public.train_orders add column if not exists link_id text;
+create unique index if not exists train_orders_code on public.train_orders (code);
+-- Every link ever used. An old one is still read while someone may be paying on it.
+create table if not exists public.train_pay_pages (
+  link_id      text primary key check (link_id ~ '^[0-9]{6,12}$'),
+  country      text not null references public.train_shops(country),
+  title        text,
+  fixed_minor  bigint,                        -- null: the payer chooses
+  checked_at   timestamptz,                   -- last asked
+  read_at      timestamptz,                   -- last understood
+  problem      text                           -- why the last look failed
+);
+-- One link for each price: Fapshi's links have a set amount.
+create table if not exists public.train_pay_links (
+  country       text not null references public.train_shops(country),
+  amount_minor  bigint not null check (amount_minor > 0),
+  link_id       text not null references public.train_pay_pages(link_id),
+  primary key (country, amount_minor)
+);
+-- Payments seen on those pages. Fapshi gives them no number, so what it shows
+-- is their identity (nth: the same person, amount and second, twice).
+create table if not exists public.train_link_payments (
+  id              bigserial primary key,
+  link_id         text not null references public.train_pay_pages(link_id),
+  payer_name      text not null,
+  amount_minor    bigint not null check (amount_minor > 0),
+  received_minor  bigint not null check (received_minor >= 0),
+  paid_text       text not null,
+  nth             int not null default 1,
+  seen_at         timestamptz not null default now(),
+  before          boolean not null default false,  -- already there when the link was added
+  payment_id      uuid unique references public.payments(id),
+  dismissed_at    timestamptz,
+  unique (link_id, paid_text, payer_name, amount_minor, nth)
+);
+
 create table if not exists public.train_runs (
   id       bigserial primary key,
   user_id  uuid not null references public.profiles(id) on delete cascade,
@@ -185,12 +227,13 @@ do $$
 declare t text;
 begin
   foreach t in array array['train_recalls', 'train_rooms', 'train_bundles', 'train_items', 'train_grants', 'train_runs', 'train_plans',
-                          'train_shops', 'train_prices', 'train_orders'] loop
+                          'train_shops', 'train_prices', 'train_orders', 'train_pay_pages', 'train_pay_links',
+                          'train_link_payments'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('revoke all on public.%I from public, anon, authenticated', t);
   end loop;
 end $$;
-revoke all on sequence public.train_runs_id_seq from public, anon, authenticated;
+revoke all on sequence public.train_runs_id_seq, public.train_link_payments_id_seq from public, anon, authenticated;
 
 -- -----------------------------------------------------------------------------
 -- The two locks
@@ -443,6 +486,44 @@ returns jsonb language sql stable security definer set search_path = public, ext
    where p.id = p_user and p.kind = 'account'
 $$;
 
+-- A name as letters only, its words in order of the alphabet: "Joel Égbe" is "egbe joel".
+create or replace function private.train_name_key(p text)
+returns text language sql immutable as $$
+  select string_agg(w, ' ' order by w)
+    from regexp_split_to_table(lower(regexp_replace(normalize(coalesce(p, ''), NFKD), E'[\u0300-\u036f]', '', 'g')), '[^a-z]+') w
+   where w <> ''
+$$;
+
+-- The order whose code is in the name typed at Fapshi.
+create or replace function private.train_code_order(p_name text)
+returns uuid language sql stable security definer set search_path = public, extensions as $$
+  select o.payment_id from train_orders o
+   where o.code is not null and o.created_at > now() - interval '180 days'
+     and position(o.code in regexp_replace(upper(p_name), '[^A-Z]', '', 'g')) > 0
+   order by o.created_at desc limit 1
+$$;
+
+-- Money that came in on a link and nobody's order explains, for staff to place.
+create or replace function private.train_loose(p_country text)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(jsonb_agg(jsonb_build_object('id', s.id, 'payer_name', s.payer_name, 'amount_minor', s.amount_minor,
+           'paid_text', s.paid_text, 'seen_at', s.seen_at,
+           -- Who it may be: the code's owner (paid twice, or another amount), then everyone waiting on that price.
+           'maybe', (select coalesce(jsonb_agg(jsonb_build_object('user_id', m.user_id, 'username', f.username, 'display_name', f.display_name,
+                              'bundle', m.bundle, 'days', m.days) order by m.first desc, m.created_at desc), '[]'::jsonb)
+                       from (select o.*, o.payment_id is not distinct from private.train_code_order(s.payer_name) as first
+                               from train_orders o join payments p on p.id = o.payment_id
+                              where o.payment_id = private.train_code_order(s.payer_name)
+                                 or (o.link_id is not null and p.status in ('initialized', 'abandoned')
+                                     and p.charge_minor = s.amount_minor
+                                     and o.created_at between s.seen_at - interval '3 days' and s.seen_at)
+                              order by first desc, o.created_at desc limit 10) m
+                       join profiles f on f.id = m.user_id)) order by s.id desc), '[]'::jsonb)
+    from (select x.* from train_link_payments x join train_pay_pages g on g.link_id = x.link_id
+           where g.country = p_country and x.payment_id is null and x.dismissed_at is null and not x.before
+           order by x.id desc limit 50) s
+$$;
+
 create or replace function public.train_admin(p_q text default null)
 returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
 declare
@@ -455,7 +536,11 @@ begin
     'bundles', (select jsonb_agg(jsonb_build_object('key', key, 'name', name, 'line', line, 'rooms', rooms) order by position)
                   from train_bundles where active),
     'shops', (select jsonb_agg(jsonb_build_object('country', h.country, 'currency', h.currency, 'on_sale', h.on_sale,
-                       'provider', h.provider, 'shown', h.shown, 'is_default', h.is_default,
+                       'provider', h.provider, 'shown', h.shown, 'is_default', h.is_default, 'pay_by', h.pay_by,
+                       'links', (select coalesce(jsonb_agg(jsonb_build_object('amount_minor', k.amount_minor, 'url', 'https://pay.fapshi.com/' || k.link_id,
+                                          'title', g.title, 'read_at', g.read_at, 'problem', g.problem) order by k.amount_minor), '[]'::jsonb)
+                                   from train_pay_links k join train_pay_pages g on g.link_id = k.link_id where k.country = h.country),
+                       'loose', private.train_loose(h.country),
                        'prices', (select coalesce(jsonb_agg(jsonb_build_object('bundle', t.bundle, 'days', t.days,
                                                                                'amount_minor', t.amount_minor)), '[]'::jsonb)
                                     from train_prices t where t.country = h.country),
@@ -555,9 +640,12 @@ end $$;
 drop function if exists public.train_shop(text);
 create or replace function public.train_shop(p_country text default null, p_exact boolean default false)
 returns jsonb language sql stable security definer set search_path = public, extensions as $$
-  select jsonb_build_object('country', h.country, 'currency', h.currency, 'on_sale', h.on_sale, 'provider', h.provider,
+  select jsonb_build_object('country', h.country, 'currency', h.currency, 'on_sale', h.on_sale, 'provider', h.provider, 'pay_by', h.pay_by,
     'staff', auth.uid() is not null and private.academy_is('support'),
-    'prices', (select coalesce(jsonb_agg(jsonb_build_object('bundle', t.bundle, 'days', t.days, 'amount_minor', t.amount_minor)
+    -- payable: with payment links, a price without a link can only be looked at.
+    'prices', (select coalesce(jsonb_agg(jsonb_build_object('bundle', t.bundle, 'days', t.days, 'amount_minor', t.amount_minor,
+                                'payable', h.pay_by = 'checkout' or exists (select 1 from train_pay_links k
+                                              where k.country = h.country and k.amount_minor = t.amount_minor))
                                 order by b.position, t.days), '[]'::jsonb)
                  from train_prices t join train_bundles b on b.key = t.bundle where t.country = h.country and b.active))
     from train_shops h
@@ -568,6 +656,19 @@ returns jsonb language sql stable security definer set search_path = public, ext
    order by h.country is not distinct from p_country desc limit 1
 $$;
 
+-- A code nobody has: no vowels, so it is never someone's name.
+create or replace function private.train_pay_code()
+returns text language plpgsql volatile security definer set search_path = public, extensions as $$
+declare c text;
+begin
+  loop
+    select string_agg(substr('BCDFGHJKLMNPQRSTVWXZ', get_byte(b, i) % 20 + 1, 1), '') into c
+      from (select extensions.gen_random_bytes(6) as b) r, generate_series(0, 5) i;
+    exit when not exists (select 1 from train_orders where code = c);
+  end loop;
+  return c;
+end $$;
+
 -- A payment to start. Before a shop is on sale only staff get this far, to try
 -- it; the API adds that a test key sells to staff only.
 create or replace function public.train_buy(p_bundle text, p_days int, p_country text)
@@ -577,6 +678,8 @@ declare
   shop  public.train_shops;
   price bigint;
   p     public.payments;
+  link  text;
+  o     public.train_orders;
 begin
   if me is null or not exists (select 1 from profiles where id = me and kind = 'account') then
     perform private.ac_fail(401, 'sign_in', 'Sign in to buy a bundle.');
@@ -600,14 +703,30 @@ begin
                 and ((g.bundle = w.key and g.ends_at is null) or (g.bundle <> w.key and h.rooms @> w.rooms))) then
     perform private.ac_fail(409, 'already_yours', 'Your bundle already opens these rooms.');
   end if;
+  if shop.pay_by = 'link' then
+    select k.link_id into link from train_pay_links k where k.country = shop.country and k.amount_minor = price;
+    if link is null then
+      perform private.ac_fail(409, 'no_link', 'That one can''t be paid for yet. Try again later, or write to us.');
+    end if;
+    -- Asking again within the day gives the same order, so the code never changes under someone paying.
+    perform pg_advisory_xact_lock(hashtextextended('train-buy:' || me::text, 0));
+    select q.* into p from payments q join train_orders x on x.payment_id = q.id
+     where x.user_id = me and x.bundle = p_bundle and x.days = p_days and x.link_id = link and q.status = 'initialized'
+       and q.charge_minor = price and q.created_at > now() - interval '24 hours' order by q.created_at desc limit 1;
+    if p.id is not null then
+      return jsonb_build_object('reference', p.reference, 'provider', p.provider);
+    end if;
+  end if;
   if (select count(*) from payments where payer_id = me and purpose = 'bundle' and created_at > now() - interval '1 hour') >= 10 then
     perform private.ac_fail(429, 'rate_limited', 'That''s a lot of tries. Wait an hour, or write to us.');
   end if;
   insert into payments (reference, provider, country, payer_id, amount_minor, currency, charge_minor, purpose)
-  values ('OCH-' || upper(encode(extensions.gen_random_bytes(8), 'hex')), shop.provider, shop.country, me, price, shop.currency,
+  values ('OCH-' || upper(encode(extensions.gen_random_bytes(8), 'hex')),
+          case when link is null then shop.provider else 'fapshi_link' end, shop.country, me, price, shop.currency,
           price, 'bundle')
   returning * into p;
-  insert into train_orders (payment_id, user_id, bundle, days) values (p.id, me, p_bundle, p_days);
+  insert into train_orders (payment_id, user_id, bundle, days, link_id, code)
+  values (p.id, me, p_bundle, p_days, link, case when link is not null then private.train_pay_code() end);
   return jsonb_build_object('reference', p.reference, 'charge_minor', p.charge_minor, 'currency', p.currency,
                             'provider', p.provider, 'bundle', p_bundle, 'name', (select name from train_bundles where key = p_bundle),
                             'days', p_days, 'payer_id', me, 'email', (select email from auth.users where id = me));
@@ -617,11 +736,110 @@ end $$;
 create or replace function public.train_payment(p_reference text)
 returns jsonb language sql stable security definer set search_path = public, extensions as $$
   select jsonb_build_object('reference', p.reference, 'status', p.status, 'provider', p.provider, 'amount_minor', p.charge_minor,
-                            'currency', p.currency, 'bundle', o.bundle, 'name', b.name, 'days', o.days, 'ends_at', g.ends_at)
+                            'currency', p.currency, 'bundle', o.bundle, 'name', b.name, 'days', o.days, 'ends_at', g.ends_at,
+                            -- Where to pay and the name to type there, until it is paid.
+                            'link', case when p.provider = 'fapshi_link' and p.status in ('initialized', 'abandoned') then
+                              jsonb_build_object('id', o.link_id, 'url', 'https://pay.fapshi.com/' || o.link_id, 'code', 'OCHESO ' || o.code,
+                                                 'trouble', (select k.problem is not null from train_pay_pages k where k.link_id = o.link_id)) end)
     from payments p join train_orders o on o.payment_id = p.id join train_bundles b on b.key = o.bundle
     left join train_grants g on g.id = o.grant_id
    where p.reference = p_reference and p.payer_id = auth.uid()
 $$;
+
+-- Which links the API should read now, and that it is reading them. {link_id}:
+-- someone is waiting on that one, at most every 8 seconds. Otherwise every
+-- minute while an order is fresh, every 10 minutes for the rest.
+create or replace function private.train_paylink_due(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare ids jsonb;
+begin
+  with due as (
+    select g.link_id from train_pay_pages g
+     where case when body ->> 'link_id' is not null
+                then g.link_id = body ->> 'link_id' and coalesce(g.checked_at < now() - interval '8 seconds', true)
+                else (exists (select 1 from train_orders o join payments p on p.id = o.payment_id
+                               where o.link_id = g.link_id and p.status in ('initialized', 'abandoned')
+                                 and o.created_at > now() - interval '2 hours')
+                      and coalesce(g.checked_at < now() - interval '45 seconds', true))
+                  or ((exists (select 1 from train_pay_links k join train_shops h on h.country = k.country
+                                where k.link_id = g.link_id and h.pay_by = 'link')
+                       or exists (select 1 from train_orders o join payments p on p.id = o.payment_id
+                                   where o.link_id = g.link_id and p.status in ('initialized', 'abandoned')
+                                     and o.created_at > now() - interval '7 days'))
+                      and coalesce(g.checked_at < now() - interval '9 minutes 30 seconds', true))
+           end
+     order by g.checked_at nulls first limit 10 for update skip locked),
+  asked as (update train_pay_pages g set checked_at = now() from due where g.link_id = due.link_id returning g.link_id)
+  select jsonb_agg(link_id) into ids from asked;
+  return jsonb_build_object('links', coalesce(ids, '[]'::jsonb));
+end $$;
+
+-- What a link's page says now: {link_id, title, fixed_minor, payments: [{name,
+-- amount_minor, received_minor, at}]}, or {link_id, problem}. New payments are
+-- kept, and each is given to the order it belongs to:
+--   1. the order's code is in the name: certain, whichever link it came by;
+--   2. the name is the account's own, and exactly one order was waiting.
+-- The amount must be the order's. Anything else waits for staff.
+create or replace function private.train_paylink_seen(body jsonb)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  page   public.train_pay_pages;
+  s      public.train_link_payments;
+  who    uuid;
+  opened text[] := '{}';
+  loose  int := 0;
+begin
+  select * into page from train_pay_pages where link_id = body ->> 'link_id' for update;
+  if page.link_id is null then
+    perform private.ac_fail(404, 'no_such_link', 'No such payment link.');
+  end if;
+  if body ->> 'problem' is not null then
+    update train_pay_pages set problem = left(body ->> 'problem', 200) where link_id = page.link_id;
+    return jsonb_build_object('opened', '[]'::jsonb, 'loose', 0);
+  end if;
+  insert into train_link_payments (link_id, payer_name, amount_minor, received_minor, paid_text, nth, before)
+  select page.link_id, x.name, x.amount_minor, least(x.received_minor, x.amount_minor), x.at,
+         row_number() over (partition by x.name, x.amount_minor, x.at), page.read_at is null
+    from jsonb_to_recordset(body -> 'payments') x(name text, amount_minor bigint, received_minor bigint, at text)
+  on conflict do nothing;
+  update train_pay_pages set read_at = now(), problem = null, title = body ->> 'title', fixed_minor = (body ->> 'fixed_minor')::bigint
+   where link_id = page.link_id;
+
+  for s in select * from train_link_payments where link_id = page.link_id and payment_id is null and dismissed_at is null
+            order by id desc limit 200 loop
+    who := private.train_code_order(s.payer_name);
+    if who is null and not s.before and char_length(private.train_name_key(s.payer_name)) >= 5 then
+      select case when count(*) = 1 then (array_agg(o.payment_id))[1] end into who
+        from train_orders o join payments p on p.id = o.payment_id join profiles f on f.id = o.user_id
+       where o.link_id = s.link_id and p.status in ('initialized', 'abandoned') and p.charge_minor = s.amount_minor
+         and o.created_at between s.seen_at - interval '24 hours' and s.seen_at
+         and private.train_name_key(f.display_name) = private.train_name_key(s.payer_name);
+    end if;
+    if who is not null and exists (select 1 from payments p where p.id = who and p.provider = 'fapshi_link'
+                                      and p.status in ('initialized', 'abandoned') and p.charge_minor = s.amount_minor) then
+      perform private.train_link_settle(s.id, who);
+      opened := opened || (select reference from payments where id = who);
+    elsif not s.before then
+      loose := loose + 1;
+    end if;
+  end loop;
+  return jsonb_build_object('opened', to_jsonb(opened), 'loose', loose);
+end $$;
+
+-- This payment pays for that order.
+create or replace function private.train_link_settle(p_seen bigint, p_payment uuid)
+returns void language plpgsql security definer set search_path = public, extensions as $$
+declare
+  s public.train_link_payments;
+  p public.payments;
+begin
+  select * into s from train_link_payments where id = p_seen for update;
+  select * into p from payments where id = p_payment;
+  perform private.ac_settle_payment(jsonb_build_object('reference', p.reference, 'provider', 'fapshi_link', 'verified', jsonb_build_object(
+    'amount', s.amount_minor, 'currency', 'XAF', 'id', 'link-' || s.link_id || '-' || s.id, 'fees', s.amount_minor - s.received_minor,
+    'channel', 'payment link', 'mode', 'live', 'payer_name', s.payer_name, 'paid_text', s.paid_text)));
+  update train_link_payments set payment_id = p.id where id = s.id;
+end $$;
 
 -- Paystack confirmed it (private.ac_settle_payment, which holds the payment's
 -- row and has checked the amount). The money is revenue at once, and the pass
@@ -707,7 +925,7 @@ begin
   perform private.train_staff(true);
   select q.* into p from payments q join train_orders o on o.payment_id = q.id where o.grant_id = p_grant for update of q;
   select * into r from private.academy_refunds where payment_id = p.id and status = 'pending';
-  if r.id is null or p.provider <> 'fapshi' then
+  if r.id is null or p.provider not in ('fapshi', 'fapshi_link') then
     perform private.ac_fail(409, 'nothing_to_send', 'There is no refund waiting to be sent by hand.');
   end if;
   perform private.ac_refund_result(jsonb_build_object('refund_id', r.id, 'status', 'processed'));
@@ -769,6 +987,106 @@ begin
   return public.train_admin();
 end $$;
 
+-- How people pay there: Fapshi's checkout, or the links below.
+create or replace function public.train_admin_pay_by(p_country text, p_pay_by text)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare old public.train_shops;
+begin
+  perform private.train_staff(true);
+  select * into old from train_shops where country = p_country and provider = 'fapshi' for update;
+  if old.country is null or p_pay_by is null or p_pay_by not in ('checkout', 'link') then
+    perform private.ac_fail(404, 'no_such_shop', 'Payment links only work where Fapshi takes the money.');
+  end if;
+  if old.pay_by <> p_pay_by then
+    update train_shops set pay_by = p_pay_by where country = p_country;
+    perform private.ac_audit('train.pay_by', 'train_shop', p_country, jsonb_build_object('pay_by', old.pay_by),
+                             jsonb_build_object('pay_by', p_pay_by));
+  end if;
+  return public.train_admin();
+end $$;
+
+-- The link for one price, or null for none. The API has read the page first.
+create or replace function public.train_admin_pay_link(p_country text, p_amount bigint, p_link text)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare was text;
+begin
+  perform private.train_staff(true);
+  if not exists (select 1 from train_shops where country = p_country and provider = 'fapshi') then
+    perform private.ac_fail(404, 'no_such_shop', 'Payment links only work where Fapshi takes the money.');
+  end if;
+  if not exists (select 1 from train_prices where country = p_country and amount_minor = p_amount) then
+    perform private.ac_fail(400, 'no_such_price', 'Nothing costs that. Save the price first.');
+  end if;
+  select link_id into was from train_pay_links where country = p_country and amount_minor = p_amount for update;
+  if p_link is null then
+    delete from train_pay_links where country = p_country and amount_minor = p_amount;
+  else
+    if p_link !~ '^[0-9]{6,12}$' then
+      perform private.ac_fail(400, 'bad_link', 'That isn''t a Fapshi payment link.');
+    end if;
+    insert into train_pay_pages (link_id, country) values (p_link, p_country) on conflict do nothing;
+    insert into train_pay_links (country, amount_minor, link_id) values (p_country, p_amount, p_link)
+    on conflict (country, amount_minor) do update set link_id = excluded.link_id;
+  end if;
+  if was is distinct from p_link then
+    perform private.ac_audit('train.pay_link', 'train_shop', p_country, jsonb_build_object('amount_minor', p_amount, 'link', was),
+                             jsonb_build_object('amount_minor', p_amount, 'link', p_link));
+  end if;
+  return public.train_admin();
+end $$;
+
+-- Give a payment nobody claimed to a customer (username or full email), as a bundle.
+create or replace function public.train_admin_link_assign(p_seen bigint, p_who text, p_bundle text, p_days int)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  s     public.train_link_payments;
+  shop  public.train_shops;
+  u     uuid;
+  p     public.payments;
+  term  text := lower(btrim(ltrim(btrim(coalesce(p_who, '')), '@')));
+begin
+  perform private.train_staff(true);
+  select * into s from train_link_payments where id = p_seen for update;
+  if s.id is null or s.payment_id is not null then
+    perform private.ac_fail(409, 'already_placed', 'That payment already belongs to someone.');
+  end if;
+  select f.id into u from profiles f left join auth.users a on a.id = f.id
+   where f.kind = 'account' and (f.username = term or lower(a.email) = term) order by f.username = term desc limit 1;
+  if u is null then
+    perform private.ac_fail(404, 'no_such_account', 'No account has that username or email.');
+  end if;
+  if not exists (select 1 from train_bundles where key = p_bundle and active) or p_days is null or p_days not in (30, 365) then
+    perform private.ac_fail(400, 'no_such_bundle', 'Choose the bundle and how long.');
+  end if;
+  select h.* into shop from train_shops h join train_pay_pages g on g.country = h.country where g.link_id = s.link_id;
+  -- Their waiting order if there is one, so the page they left open opens too.
+  select q.* into p from payments q join train_orders o on o.payment_id = q.id
+   where o.user_id = u and o.bundle = p_bundle and o.days = p_days and q.provider = 'fapshi_link'
+     and q.status in ('initialized', 'abandoned') and q.charge_minor = s.amount_minor order by q.created_at desc limit 1;
+  if p.id is null then
+    insert into payments (reference, provider, country, payer_id, amount_minor, currency, charge_minor, purpose)
+    values ('OCH-' || upper(encode(extensions.gen_random_bytes(8), 'hex')), 'fapshi_link', shop.country, u, s.amount_minor, shop.currency,
+            s.amount_minor, 'bundle') returning * into p;
+    insert into train_orders (payment_id, user_id, bundle, days) values (p.id, u, p_bundle, p_days);
+  end if;
+  perform private.train_link_settle(s.id, p.id);
+  perform private.ac_audit('train.link_assign', 'train_link_payment', s.id::text, to_jsonb(s),
+                           jsonb_build_object('reference', p.reference, 'user_id', u, 'bundle', p_bundle, 'days', p_days));
+  return public.train_admin();
+end $$;
+
+-- Not for a bundle: off the list. The money and the record of it stay.
+create or replace function public.train_admin_link_dismiss(p_seen bigint)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+begin
+  perform private.train_staff(true);
+  update train_link_payments set dismissed_at = now() where id = p_seen and payment_id is null and dismissed_at is null;
+  if found then
+    perform private.ac_audit('train.link_dismiss', 'train_link_payment', p_seen::text, null, null);
+  end if;
+  return public.train_admin();
+end $$;
+
 create or replace function public.train_admin_shop(p_country text, p_on boolean)
 returns jsonb language plpgsql security definer set search_path = public, extensions as $$
 declare
@@ -805,5 +1123,7 @@ grant execute on function public.train_finish(text, int, jsonb, date), public.tr
                           public.train_admin_grant(uuid, text, int, boolean, text),
                           public.train_admin_revoke(uuid), public.train_buy(text, int, text), public.train_payment(text),
                           public.train_admin_refund(uuid), public.train_admin_refund_sent(uuid),
-                          public.train_admin_shop(text, boolean),
+                          public.train_admin_shop(text, boolean), public.train_admin_pay_by(text, text),
+                          public.train_admin_pay_link(text, bigint, text), public.train_admin_link_dismiss(bigint),
+                          public.train_admin_link_assign(bigint, text, text, int),
                           public.train_admin_pricing(text, jsonb, boolean, boolean) to authenticated;
