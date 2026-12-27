@@ -56,3 +56,45 @@ def test_granting_a_bundle(monkeypatch):
         assert client.post("/v1/train/admin/grants", headers=AUTH,
                            json={"user_id": USER, "bundle": "all", **wrong}).status_code == 422
     assert client.get("/v1/train/admin").status_code == 401
+
+
+def test_the_plan_is_saved_and_loaded_in_one_call(monkeypatch):
+    log = install(monkeypatch, {"train_sync": {"plan": None}})
+    assert client.post("/v1/train/plan", json={}).status_code == 401
+    assert client.post("/v1/train/plan", json={}, headers=AUTH).json() == {"plan": None}
+    assert log[-1][2:] == ("train_sync", {"p_book": None, "p_since": 0, "p_push": {}})
+    one = {"id": USER, "puzzle": "abcd1234-10", "right": True, "day": "2026-12-27"}
+    client.post("/v1/train/plan", json={"plan": USER, "since": 7, "push": {"answers": [one], "course": None}}, headers=AUTH)
+    # A course let go is said; what wasn't mentioned isn't.
+    assert log[-1][3] == {"p_book": USER, "p_since": 7, "p_push": {"answers": [one], "course": None}}
+    for wrong in ({"push": {"start": {"id": USER, "source": "chessbase", "username": "x"}}}, {"push": {"answers": [{**one, "id": "1"}]}},
+                  {"push": {"user_id": USER}}, {"since": -1}):
+        assert client.post("/v1/train/plan", json=wrong, headers=AUTH).status_code == 422
+    assert client.delete("/v1/train/plan", headers=AUTH).status_code == 204
+
+
+def test_reading_on_our_server(monkeypatch):
+    log = install(monkeypatch, {"train_read": {"open": True}, "train_read_start": {"status": "finding"}, "train_read_stop": {"open": True}})
+    assert client.get("/v1/train/reads").status_code == 401
+    assert client.get("/v1/train/reads", headers=AUTH).json() == {"open": True}
+    assert client.post("/v1/train/reads", json={"source": "lichess", "username": "ana"}, headers=AUTH).json() == {"status": "finding"}
+    assert log[-1][3] == {"p_source": "lichess", "p_username": "ana", "p_want": 20, "p_pace": "all", "p_replace": False}
+    for wrong in ({"username": "a/../b"}, {"count": 500}, {"pace": "slow"}):
+        assert client.post("/v1/train/reads", json={"source": "lichess", "username": "ana", **wrong}, headers=AUTH).status_code == 422
+    assert client.delete("/v1/train/reads", headers=AUTH).status_code == 200
+
+
+def test_deleting_an_account(monkeypatch):
+    log = install(monkeypatch, {"account_deletion": {"blocks": []}, "account_delete": {"deleted": True}})
+    assert client.post("/v1/me/deletion", json={"confirm": "DELETE"}).status_code == 401
+    assert client.get("/v1/me/deletion", headers=AUTH).json() == {"blocks": []}
+    assert client.post("/v1/me/deletion", json={}, headers=AUTH).status_code == 422
+    assert client.post("/v1/me/deletion", json={"confirm": "DELETE"}, headers=AUTH).json() == {"deleted": True}
+    assert log[-1][2:] == ("account_delete", {"p_confirm": "DELETE"})
+
+
+def test_the_goodbye_email():
+    from mail import render
+
+    m = render({"template": "account_deleted", "to": "a@example.com", "data": {}})
+    assert "deleted" in m["subject"] and "Deleted player" in m["text"]

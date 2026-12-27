@@ -42,3 +42,9 @@ class ProfileUpdate(BaseModel):
     display_name: Optional[str] = Field(None, min_length=1, max_length=60)
     avatar_url: Optional[str] = Field(None, max_length=500)
     country: Optional[str] = Field(None, pattern=r"^[A-Z]{2}$")
+
+
+class DeleteIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # The word typed by hand: DELETE.
+    confirm: str = Field(max_length=20)

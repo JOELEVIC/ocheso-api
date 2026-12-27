@@ -101,6 +101,9 @@ create table if not exists public.profiles (
   updated_at      timestamptz not null default now()
 );
 
+-- Set when someone deletes their account (db/account.sql): the row stays, as
+-- "Deleted player" with nothing else on it, for the games they played with others.
+alter table public.profiles add column if not exists closed_at timestamptz;
 alter table public.profiles add column if not exists kind text not null default 'account';
 alter table public.profiles drop constraint if exists profiles_kind_check;
 -- A member has no username, so nothing that looks people up by name -
@@ -143,7 +146,8 @@ create trigger profiles_integrity before insert or update of id, kind on public.
 create or replace function public.handle_deleted_user()
 returns trigger language plpgsql security definer set search_path = public, extensions as $$
 begin
-  delete from profiles where id = old.id and kind = 'account';
+  -- One closed properly has been emptied already, and stays for its games.
+  delete from profiles where id = old.id and kind = 'account' and closed_at is null;
   return old;
 end $$;
 
@@ -1229,7 +1233,7 @@ create policy profiles_read on public.profiles for select to anon, authenticated
   using (kind = 'account' or private.member_visible(id));
 drop policy if exists profiles_update_self on public.profiles;
 create policy profiles_update_self on public.profiles for update to authenticated
-  using (id = auth.uid()) with check (id = auth.uid());
+  using (id = auth.uid() and closed_at is null) with check (id = auth.uid());
 
 -- Tournaments: listed events once published; everything you run or are in.
 -- Drafts are visible to their staff only.

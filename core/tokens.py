@@ -51,6 +51,7 @@ PLATFORM_PREFIXES = ("ochs_", "ochp_", "oche_", "och_")
 
 TICK_LABEL = "ocheso:v1:tick"
 ACADEMY_TICK_LABEL = "ocheso:v1:academy-tick"
+TRAIN_TICK_LABEL = "ocheso:v1:train-tick"
 IP_LABEL = "ocheso:v1:ip"
 # How far a tick's own timestamp may be from ours. pg_cron fires every 10 s
 # and pg_net posts within a second or two; 90 s allows for a slow queue

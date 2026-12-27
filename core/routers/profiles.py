@@ -7,7 +7,7 @@ from postgrest import APIError
 
 from db import CallerDb, UserDb, one, rows
 from lookups import optional_rpc
-from schemas.profile import MeOut, ProfileOut, ProfileUpdate
+from schemas.profile import DeleteIn, MeOut, ProfileOut, ProfileUpdate
 
 router = APIRouter(tags=["Profiles"])
 log = logging.getLogger("ocheso.profiles")
@@ -57,6 +57,16 @@ def update_me(body: ProfileUpdate, db: UserDb):
     # RLS limits this to your own row whatever id is named; the id only says
     # which row that is.
     return one(db.table("profiles").update(changes).eq("id", mine["id"]).execute())
+
+
+@router.get("/v1/me/deletion", summary="What deleting your account would do, and what stands in the way")
+def deletion(db: UserDb):
+    return db.rpc("account_deletion", {}).execute().data
+
+
+@router.post("/v1/me/deletion", summary="Delete your account, for good (db/account.sql)")
+def delete_me(body: DeleteIn, db: UserDb):
+    return db.rpc("account_delete", {"p_confirm": body.confirm}).execute().data
 
 
 @router.get("/v1/profiles/{username}", response_model=ProfileOut, summary="A player")

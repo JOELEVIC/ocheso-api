@@ -11,3 +11,5 @@ chess>=1.11.0
 # binary in agents/bin. No inference runtime: the function ships whole, with
 # nothing installed at cold start.
 numpy>=2.0
+# Lichess and Chess.com, for the games reader (agents/reading.py).
+httpx>=0.27.0

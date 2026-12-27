@@ -221,7 +221,9 @@ begin
   if tg_op = 'INSERT' and not private.ac_is_adult(new.birth_year, new.birth_month) then
     perform private.ac_fail(403, 'adults_only', 'Ocheso Academy is for adults (18 and over) for now.');
   end if;
-  if tg_op = 'UPDATE' and (new.birth_year, new.birth_month, new.invited_by, new.terms_version, new.joined_at)
+  -- Deleting an account blanks them (db/account.sql).
+  if tg_op = 'UPDATE' and not exists (select 1 from profiles where id = new.profile_id and closed_at is not null)
+     and (new.birth_year, new.birth_month, new.invited_by, new.terms_version, new.joined_at)
                           is distinct from (old.birth_year, old.birth_month, old.invited_by, old.terms_version, old.joined_at) then
     perform private.ac_fail(403, 'immutable_field', 'That part of an academy profile can''t be changed.');
   end if;

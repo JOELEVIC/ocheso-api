@@ -118,7 +118,7 @@ def jwt_db(authorization: Optional[str]) -> SyncPostgrestClient:
 
 
 # -----------------------------------------------------------------------------
-# The three platform dispatchers (db/platforms.sql). Like the agents' calls
+# The platform dispatchers (db/platforms.sql, academy.sql, train_plan.sql). Like the agents' calls
 # (agent_routes/connect.py), a request goes in as anon, signed by this API with
 # REFEREE_SECRET (play/referee.py sign_request): the signature is the gate, the
 # `kind` inside it picks what the dispatcher does, and each dispatcher answers
@@ -129,6 +129,7 @@ def jwt_db(authorization: Optional[str]) -> SyncPostgrestClient:
 #   org_call     org-*   a platform's server holding an ochs_ key
 #   system_call  sys-*   the autopilot tick
 #   academy_call ac-*    Ocheso Academy: link checks, later payments and payouts
+#   train_call   tr-*    Train: the reader of players' games (agents/reading.py)
 # -----------------------------------------------------------------------------
 def _dispatch(fn: str, kind: str, body: dict, off: str) -> Any:
     payload, sig = sign_request(kind, body, off=off)
@@ -150,6 +151,11 @@ def system_call(kind: str, body: dict) -> Any:
 def academy_call(kind: str, body: dict) -> Any:
     """Ocheso Academy's dispatcher (db/academy.sql): ac-* kinds only."""
     return _dispatch("academy_call", kind, body, "Ocheso Academy isn't switched on yet: the API has no signing key.")
+
+
+def train_call(kind: str, body: dict) -> Any:
+    """The games reader's dispatcher (db/train_plan.sql): tr-* kinds only."""
+    return _dispatch("train_call", kind, body, "Reading games isn't switched on yet: the API has no signing key.")
 
 
 CallerDb = Annotated[SyncPostgrestClient, Depends(caller_db)]

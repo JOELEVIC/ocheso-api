@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import date
-from typing import Annotated, Literal, Optional
+from datetime import date, datetime
+from typing import Annotated, Any, Literal, Optional
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -82,3 +82,65 @@ class PlaceIn(BaseModel):
     who: str = Field(min_length=2, max_length=200)
     bundle: str = Field(min_length=3, max_length=31)
     days: Literal[30, 365]
+
+
+Username = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{2,30}$")]
+Source = Literal["lichess", "chesscom"]
+Pace = Literal["all", "bullet", "blitz", "rapid", "daily"]
+
+
+class PlanStart(BaseModel):
+    """A plan begun on a device before anyone signed in on it."""
+    model_config = ConfigDict(extra="forbid")
+    id: UUID
+    source: Source
+    username: Username
+    # The account holds another username's games: take this one instead.
+    replace: bool = False
+
+
+class Scope(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    count: int = Field(ge=1, le=200)
+    pace: Pace
+
+
+class Answer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Made by the device, so an answer sent twice counts once.
+    id: UUID
+    puzzle: str = Field(max_length=40)
+    right: bool
+    day: date
+
+
+class PlanPush(BaseModel):
+    """What a device has that the account hasn't. Leave out what it hasn't."""
+    model_config = ConfigDict(extra="forbid")
+    start: Optional[PlanStart] = None
+    scope: Optional[Scope] = None
+    built_at: Optional[datetime] = None
+    games: list[dict[str, Any]] = Field(default=[], max_length=300)
+    puzzles: list[dict[str, Any]] = Field(default=[], max_length=3000)
+    reviews: dict[str, dict[str, Any]] = Field(default={}, max_length=3000)
+    days: dict[str, dict[str, Any]] = Field(default={}, max_length=1000)
+    answers: list[Answer] = Field(default=[], max_length=500)
+    # null lets the seven days go.
+    course: Optional[dict[str, Any]] = None
+
+
+class PlanIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # The plan this device holds and the revision it has seen; neither the first time.
+    plan: Optional[UUID] = None
+    since: int = Field(default=0, ge=0)
+    push: Optional[PlanPush] = None
+
+
+class ReadIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source: Source
+    username: Username
+    count: int = Field(default=20, ge=1, le=200)
+    pace: Pace = "all"
+    replace: bool = False

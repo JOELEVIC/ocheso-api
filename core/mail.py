@@ -293,6 +293,12 @@ def render(message: dict) -> dict:
              "If you don't, nothing happens."],
             ("Open the invitation", link), org.get("name"), org.get("support_email"),
         )
+    if template == "account_deleted":
+        return _notice(
+            "Your Ocheso account is deleted",
+            ["Your Ocheso account and what was in it are deleted: your name, username, training, linked ratings and messages.",
+             "Games you played against other people stay, under \"Deleted player\". Records of payments stay for as long as the law asks.",
+             "If this wasn't you, reply to this email today."])
     if template == "postponed":
         have = (f" ({data['approved']} of {data['min_players']} players)"
                 if data.get("approved") is not None and data.get("min_players") else "")

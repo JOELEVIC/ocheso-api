@@ -16,7 +16,7 @@ from pathlib import Path
 # function's root is the repository, so core/ is in its bundle too.
 sys.path.insert(0, str(Path(__file__).resolve().parent / "core"))
 
-from agent_routes import agents, connect  # noqa: E402
+from agent_routes import agents, connect, reading  # noqa: E402
 from web import make_app  # noqa: E402
 
 app = make_app(
@@ -30,5 +30,7 @@ app = make_app(
     redoc_url=None,
 )
 
+# Before the agents' own routes, which take /v1/agents/{id}.
+app.include_router(reading.router)
 app.include_router(agents.router)
 app.include_router(connect.router)

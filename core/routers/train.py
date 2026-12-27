@@ -23,7 +23,7 @@ from postgrest import APIError
 from academy import fapshi, money, paylinks, paystack
 from config import settings
 from db import CallerDb, Refusal, UserDb, academy_call
-from schemas.train import BuyIn, FinishIn, GrantIn, PayLinkIn, PlaceIn, RecallIn, ShopIn
+from schemas.train import BuyIn, FinishIn, GrantIn, PayLinkIn, PlaceIn, PlanIn, ReadIn, RecallIn, ShopIn
 
 log = logging.getLogger("ocheso.train")
 
@@ -59,6 +59,39 @@ def recall(db: UserDb, day: Optional[date] = None):
 @router.post("/recall", summary="Keep today's memory test")
 def keep_recall(body: RecallIn, db: UserDb):
     return db.rpc("train_recall", {"p_day": body.day.isoformat() if body.day else None, "p_pieces": body.pieces}).execute().data
+
+
+# -----------------------------------------------------------------------------
+# The plan from someone's own games (db/train_plan.sql). A device says what it
+# has done and which revision it has seen, and gets what is newer: the same
+# call saves and loads, and sending it again changes nothing.
+# -----------------------------------------------------------------------------
+@router.post("/plan", summary="Your plan and practice: save what's new here, get what's new elsewhere")
+def plan(body: PlanIn, db: UserDb):
+    # exclude_unset, so a course that was let go (null) differs from one not mentioned.
+    push = body.push.model_dump(mode="json", exclude_unset=True) if body.push else {}
+    return db.rpc("train_sync", {"p_book": str(body.plan) if body.plan else None, "p_since": body.since, "p_push": push}).execute().data
+
+
+@router.delete("/plan", status_code=204, summary="Let the plan go, with its practice history")
+def forget_plan(db: UserDb):
+    db.rpc("train_forget", {}).execute()
+
+
+@router.get("/reads", summary="How far our server is with your games")
+def reads(db: UserDb):
+    return db.rpc("train_read", {}).execute().data
+
+
+@router.post("/reads", summary="Read your newest games on our server (agents/reading.py)")
+def start_read(body: ReadIn, db: UserDb):
+    return db.rpc("train_read_start", {"p_source": body.source, "p_username": body.username, "p_want": body.count,
+                                       "p_pace": body.pace, "p_replace": body.replace}).execute().data
+
+
+@router.delete("/reads", summary="Stop reading; what is read stays")
+def stop_read(db: UserDb):
+    return db.rpc("train_read_stop", {}).execute().data
 
 
 # -----------------------------------------------------------------------------
