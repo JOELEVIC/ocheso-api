@@ -426,17 +426,17 @@ begin
     held := gen_random_uuid();
   end if;
   select * into b from train_books where user_id = r.user_id;
-  if private.train_read_left(r.user_id) = 0 then
-    update train_reads set status = 'resting', lease = null, lease_until = null,
-           next_at = ((now() at time zone 'utc')::date + 1)::timestamp at time zone 'utc' + interval '5 minutes' where id = r.id;
-    return jsonb_build_object('work', null);
-  end if;
   -- A game that broke the reader three times is passed over.
   delete from train_read_games where read_id = r.id and tries >= 3;
   select * into g from train_read_games where read_id = r.id order by pos limit 1 for update;
   if g.id is null and r.total > 0 then
     update train_reads set status = 'done', finished_at = now(), lease = null, lease_until = null where id = r.id;
     return jsonb_build_object('work', null, 'finished', true);
+  end if;
+  if private.train_read_left(r.user_id) = 0 then
+    update train_reads set status = 'resting', lease = null, lease_until = null,
+           next_at = ((now() at time zone 'utc')::date + 1)::timestamp at time zone 'utc' + interval '5 minutes' where id = r.id;
+    return jsonb_build_object('work', null);
   end if;
   update train_reads set lease = held, lease_until = now() + interval '90 seconds',
          status = case when g.id is null then 'finding' else 'reading' end where id = r.id;
