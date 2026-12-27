@@ -141,6 +141,6 @@ class ReadIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source: Source
     username: Username
-    count: int = Field(default=20, ge=1, le=200)
+    count: int = Field(default=50, ge=1, le=200)
     pace: Pace = "all"
     replace: bool = False

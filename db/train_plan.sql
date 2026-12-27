@@ -112,13 +112,25 @@ create table if not exists public.train_read_days (
 );
 
 -- Reading on the server costs money, so it is off until tick_url says where
--- the reader is, and it has two ceilings: games a player a day, and in all.
+-- the reader is, and it has two ceilings: games a player a day (more with a
+-- bundle), and in all.
 create table if not exists private.train_read_settings (
   id          boolean primary key default true check (id),
   tick_url    text check (tick_url ~ '^https?://'),
-  player_day  int not null default 20 check (player_day between 1 and 200),
+  free_day    int not null default 10 check (free_day between 1 and 200),
+  bundle_day  int not null default 50 check (bundle_day between 1 and 200),
   all_day     int not null default 2000 check (all_day >= 0)
 );
+-- Until 27 Dec 2026 everyone had the same 20 a day, in player_day.
+do $$
+begin
+  if exists (select 1 from information_schema.columns where table_schema = 'private' and table_name = 'train_read_settings' and column_name = 'player_day') then
+    alter table private.train_read_settings add column free_day int not null default 10 check (free_day between 1 and 200);
+    alter table private.train_read_settings rename column player_day to bundle_day;
+    alter table private.train_read_settings alter column bundle_day set default 50;
+    update private.train_read_settings set bundle_day = 50;
+  end if;
+end $$;
 insert into private.train_read_settings default values on conflict do nothing;
 revoke all on private.train_read_settings from public, anon, authenticated;
 
@@ -317,17 +329,28 @@ returns jsonb language sql stable security definer set search_path = public, ext
     'done', r.done, 'mistakes', r.mistakes, 'next_at', case when r.status = 'resting' then r.next_at end, 'started_at', r.created_at)
 $$;
 
+-- What someone may have read: {day, most}, games a day and the furthest back.
+-- Any running bundle raises both.
+create or replace function private.train_read_share(p_user uuid)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select case when exists (select 1 from train_grants g where g.user_id = p_user and private.train_grant_active(g))
+              then jsonb_build_object('day', s.bundle_day, 'most', 200)
+              else jsonb_build_object('day', s.free_day, 'most', s.free_day) end
+    from private.train_read_settings s
+$$;
+
 create or replace function public.train_read()
 returns jsonb language sql stable security definer set search_path = public, extensions as $$
   select jsonb_build_object(
-    'open', (select tick_url is not null from private.train_read_settings), 'a_day', (select player_day from private.train_read_settings),
+    'open', (select tick_url is not null from private.train_read_settings), 'a_day', (private.train_read_share(auth.uid()) ->> 'day')::int,
+    'most', (private.train_read_share(auth.uid()) ->> 'most')::int,
     'read', (select private.train_read_view(r) from train_reads r where r.user_id = auth.uid() order by r.created_at desc limit 1))
 $$;
 
 create or replace function private.train_read_left(p_user uuid)
 returns int language sql stable security definer set search_path = public, extensions as $$
   select greatest(0, least(
-    s.player_day - coalesce((select games from train_read_days where user_id = p_user and day = (now() at time zone 'utc')::date), 0),
+    (private.train_read_share(p_user) ->> 'day')::int - coalesce((select games from train_read_days where user_id = p_user and day = (now() at time zone 'utc')::date), 0),
     s.all_day - coalesce((select sum(games) from train_read_days where day = (now() at time zone 'utc')::date), 0)))::int
     from private.train_read_settings s
 $$;
@@ -349,13 +372,15 @@ begin
     timeout_milliseconds := 60000);
 end $$;
 
--- Starts reading the newest games. One read at a time each.
+-- Starts reading the newest games, as many as this person may. One read at a
+-- time each.
 create or replace function public.train_read_start(p_source text, p_username text, p_want int, p_pace text, p_replace boolean default false)
 returns jsonb language plpgsql security definer set search_path = public, extensions as $$
 declare
   me uuid := auth.uid();
   b  public.train_books;
   r  public.train_reads;
+  n  int := least(p_want, (private.train_read_share(me) ->> 'most')::int);
 begin
   if me is null then perform private.ac_fail(401, 'sign_in', 'Sign in and we read your games for you.'); end if;
   if (select tick_url from private.train_read_settings) is null then
@@ -377,13 +402,13 @@ begin
   end if;
   if b.id is null then
     insert into train_books (user_id, id, source, username, scope)
-    values (me, gen_random_uuid(), p_source, p_username, jsonb_build_object('count', p_want, 'pace', p_pace)) returning * into b;
+    values (me, gen_random_uuid(), p_source, p_username, jsonb_build_object('count', n, 'pace', p_pace)) returning * into b;
   elsif exists (select 1 from train_reads where user_id = me and status in ('finding', 'reading', 'resting')) then
     perform private.ac_fail(409, 'reading', 'We''re reading your games already.');
   else
-    update train_books set rev = rev + 1, scope = jsonb_build_object('count', p_want, 'pace', p_pace) where user_id = me;
+    update train_books set rev = rev + 1, scope = jsonb_build_object('count', n, 'pace', p_pace) where user_id = me;
   end if;
-  insert into train_reads (user_id, book, want, pace) values (me, b.id, p_want, p_pace) returning * into r;
+  insert into train_reads (user_id, book, want, pace) values (me, b.id, n, p_pace) returning * into r;
   perform private.train_read_kick();
   return private.train_read_view(r);
 end $$;
