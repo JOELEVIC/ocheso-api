@@ -34,7 +34,7 @@ from academy import money, paystack
 from config import settings
 from db import CallerDb, Refusal, UserDb, academy_call, rows
 from schemas.academy import (AvailabilitySlot, CoachPause, CoachReview, CoachStatusIn, CoachSubmit, CoachUpdate,
-                             CountryChange, DisputeDecision, PayoutAccountIn, ArticleIn, ArticleStatusIn, BoardIn,
+                             CommissionChange, CountryChange, DisputeDecision, PayoutAccountIn, ArticleIn, ArticleStatusIn, BoardIn,
                              EventIn, FlagDecision, IdProofIn, FlagRaise, GoalIn, GuideStepIn, HideReviewIn, HomeworkCheck, HomeworkIn, HomeworkSubmit,
                              MessageIn, ReviewIn, DisputeIn, StaffNamed, HoldIn, JoinIn, LessonUpdate, LinkDecision,
                              LinkIn, MemberUpdate, PayIn, RolesIn, StaffChange, TimeOffIn, WaitlistIn)
@@ -343,6 +343,13 @@ def admin_countries(db: UserDb):
 def admin_set_country(code: str, body: CountryChange, db: UserDb):
     return _data(db.rpc("academy_set_country", {
         "p_code": code.upper(), "p_changes": body.changes, "p_confirm": body.confirm,
+    }).execute())
+
+
+@router.put("/admin/countries/{code}/commission", summary="Change a country's commission (admin)")
+def admin_set_commission(code: str, body: CommissionChange, db: UserDb):
+    return _data(db.rpc("academy_set_commission", {
+        "p_code": code.upper(), "p_tiers": body.tiers, "p_invited_bps": body.invited_bps, "p_confirm": body.confirm,
     }).execute())
 
 

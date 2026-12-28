@@ -338,6 +338,7 @@ returns jsonb language sql stable security definer set search_path = public, ext
               else jsonb_build_object('day', s.free_day, 'most', s.free_day) end
     from private.train_read_settings s
 $$;
+revoke all on function private.train_read_share(uuid) from public, anon, authenticated;
 
 create or replace function public.train_read()
 returns jsonb language sql stable security definer set search_path = public, extensions as $$

@@ -144,3 +144,26 @@ def test_country_change_passes_the_confirmation(monkeypatch, on):
                      json={"changes": {"payments_on": True}, "confirm": "NG"})
     assert r.status_code == 200
     assert log[-1][2:] == ("academy_set_country", {"p_code": "NG", "p_changes": {"payments_on": True}, "p_confirm": "NG"})
+
+
+def test_commission_change_goes_to_its_own_function(monkeypatch, on):
+    log = install(monkeypatch, {"academy_set_commission": {"code": "NG"}})
+    r = client.put("/v1/academy/admin/countries/ng/commission", headers=AUTH,
+                   json={"tiers": [[0, 2500], [20, 2000]], "invited_bps": 1000, "confirm": "NG"})
+    assert r.status_code == 200
+    assert log[-1][2:] == ("academy_set_commission", {
+        "p_code": "NG", "p_tiers": [(0, 2500), (20, 2000)], "p_invited_bps": 1000, "p_confirm": "NG"})
+
+
+def test_commission_change_refuses_a_malformed_table(monkeypatch, on):
+    install(monkeypatch, {})
+    for body in ({"tiers": [], "invited_bps": 0}, {"tiers": [[0]], "invited_bps": 0}, {"tiers": [[0, 2500]]},
+                 {"tiers": [[0, 2500.5]], "invited_bps": 0}, {"tiers": [[0, 2500]], "invited_bps": 0, "x": 1}):
+        r = client.put("/v1/academy/admin/countries/NG/commission", headers=AUTH, json=body)
+        assert r.status_code == 422, body
+
+
+def test_commission_needs_a_sign_in(monkeypatch, on):
+    install(monkeypatch, {})
+    r = client.put("/v1/academy/admin/countries/NG/commission", json={"tiers": [[0, 2500]], "invited_bps": 0})
+    assert r.status_code == 401

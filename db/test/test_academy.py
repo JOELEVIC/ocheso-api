@@ -236,6 +236,12 @@ denied("money can't be switched on where there's no provider",
        "select academy_set_country('GH', '{\"payments_on\": true}'::jsonb, 'GH')", ADMIN)
 denied("an unknown setting is refused",
        "select academy_set_country('NG', '{\"commission\": 0}'::jsonb, null)", ADMIN, "unknown_field")
+denied("commission isn't changed through the country's settings",
+       "select academy_set_country('NG', '{\"services\": {\"news\": true, \"commission\": {\"tiers\": [[0, 0]]}}}'::jsonb, null)",
+       ADMIN, "commission_elsewhere")
+allowed("and saving other services keeps it",
+        "select academy_set_country('GH', '{\"services\": {\"guides\": true}}'::jsonb, null) -> 'services' ->> 'guides'",
+        ADMIN, "true")
 allowed("an admin adds a country",
         "select academy_set_country('KE', '{\"name\": \"Kenya\", \"currency\": \"KES\", \"timezone\": "
         "\"Africa/Nairobi\"}'::jsonb, null) ->> 'payments_on'", ADMIN, "false")
@@ -787,6 +793,62 @@ value(f"set session_replication_role = replica; update academy_members set invit
 check("a student the coach brought in: 10%", value(f"select private.ac_commission_bps('{L2}')") == "1000")
 value(f"set session_replication_role = replica; update academy_members set invited_by = null where profile_id = '{PUPIL}'")
 value(f"update coaches set hours_taught = 1 where profile_id = '{COACH}'")
+
+# The commission page: admins only, checked, confirmed, logged; booked lessons keep theirs.
+def commission(tiers, invited="1000", confirm="'NG'", code="NG"):
+    return f"select academy_set_commission('{code}', '{tiers}'::jsonb, {invited}, {confirm})"
+
+
+NEW = "[[0, 3000], [10, 2200]]"
+denied("support can't change commission", commission(NEW), SUPPORT_NG, "staff_only")
+denied("nor can a coach", commission(NEW), COACH, "staff_only")
+denied("nor a visitor", commission(NEW), ANON)
+denied("it needs the country code typed again", commission(NEW, confirm="null"), ADMIN, "confirm_required")
+denied("the wrong code is refused", commission(NEW, confirm="'GH'"), ADMIN, "confirm_required")
+denied("a country we don't have", commission(NEW, code="ZZ", confirm="'ZZ'"), ADMIN, "not_found")
+for what, tiers, code in [
+    ("no rates at all", "[]", "invalid_tiers"), ("not a list", '{"a": 1}', "invalid_tiers"),
+    ("a rate that isn't a pair", "[[0, 2500, 1]]", "invalid_tiers"), ("a rate that isn't a list", "[5]", "invalid_tiers"),
+    ("a word for a rate", '[[0, "x"]]', "invalid_tiers"), ("a table that doesn't start at 0", "[[5, 2500]]", "invalid_tiers"),
+    ("hours out of order", "[[0, 2500], [50, 2000], [20, 1500]]", "invalid_tiers"),
+    ("the same hours twice", "[[0, 2500], [0, 2000]]", "invalid_tiers"),
+    ("seven rates", "[[0,9],[1,8],[2,7],[3,6],[4,5],[5,4],[6,3]]", "invalid_tiers"),
+    ("a rate over 50%", "[[0, 5001]]", "invalid_rate"), ("a rate below zero", "[[0, -1]]", "invalid_rate"),
+    ("a rate that rises with hours", "[[0, 2000], [20, 2500]]", "rate_rises"),
+]:
+    denied(f"refused: {what}", commission(tiers), ADMIN, code)
+denied("refused: no invited rate", commission(NEW, invited="null"), ADMIN, "invalid_rate")
+denied("saving the same table again is nothing", commission("[[0, 2500], [20, 2000], [100, 1500]]"), ADMIN,
+       "nothing_to_change")
+LB = json.loads(allowed("a lesson held before the change", hold(PUPIL, 20, 10), PUPIL) or "{}").get("id", "")
+allowed("an admin changes it", commission(NEW, "800") + " -> 'services' -> 'commission' ->> 'invited_bps'", ADMIN, "800")
+allowed("the other services are untouched", "select (services ? 'news')::text || (services ? 'payout_weekday')::text "
+        "from academy_countries where code = 'NG'", ADMIN, "truetrue")
+LA = json.loads(allowed("a lesson held after it", hold(PUPIL, 21, 10), PUPIL) or "{}").get("id", "")
+
+
+def bps(lid):
+    return value(f"select private.ac_commission_bps('{lid}')")
+
+
+check("the lesson already held keeps 25%", bps(LB) == "2500", bps(LB))
+check("the new one is at 30%", bps(LA) == "3000", bps(LA))
+value(f"update coaches set hours_taught = 20 where profile_id = '{COACH}'")
+check("hours taught since still earn the old table's better rate", bps(LB) == "2000", bps(LB))
+check("and the new table's", bps(LA) == "2200", bps(LA))
+value(f"set session_replication_role = replica; update academy_members set invited_by = '{COACH}' where profile_id = '{PUPIL}'")
+check("the invited rate is kept too", (bps(LB), bps(LA)) == ("1000", "800"), f"{bps(LB)} {bps(LA)}")
+value(f"set session_replication_role = replica; update academy_members set invited_by = null where profile_id = '{PUPIL}'")
+value(f"update coaches set hours_taught = 1 where profile_id = '{COACH}'")
+allowed("the change is in the audit log, with both tables",
+        "select count(*) from private.academy_audit where action = 'commission.set' and subject_id = 'NG' "
+        f"and actor = '{ADMIN}' and before ->> 'invited_bps' = '1000' and after ->> 'invited_bps' = '800'", None, "1")
+allowed("a country with no table of its own can be given one",
+        commission("[[0, 2000]]", code="GH", confirm="'GH'") + " -> 'services' -> 'commission' -> 'tiers' -> 0 ->> 1",
+        ADMIN, "2000")
+allowed("and put back", commission("[[0, 2500], [20, 2000], [100, 1500]]") + " ->> 'code'", ADMIN, "NG")
+for lid in (LB, LA):
+    allowed("the hold is let go", f"select academy_cancel_lesson('{lid}') ->> 'status'", PUPIL, "let_go")
 
 # A no-show, disputed, then split by support.
 L4 = json.loads(allowed("the second student books with credit", hold(PUPIL2, 7, 10), PUPIL2) or "{}").get("id", "")

@@ -59,6 +59,18 @@ class CountryChange(BaseModel):
     confirm: Optional[str] = None
 
 
+class CommissionChange(BaseModel):
+    """A country's whole commission table (academy_set_commission): [hours
+    taught, basis points] pairs and the rate on students a coach invited.
+    `confirm` is the country code typed again."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tiers: list[tuple[int, int]] = Field(min_length=1, max_length=6)
+    invited_bps: int
+    confirm: Optional[str] = None
+
+
 class StaffChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

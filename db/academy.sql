@@ -866,6 +866,11 @@ begin
   end if;
 
   select * into before_row from academy_countries where code = p_code for update;
+  -- Commission has its own function, with its own checks (academy_set_commission).
+  if p_changes -> 'services' ? 'commission'
+     and p_changes -> 'services' -> 'commission' is distinct from before_row.services -> 'commission' then
+    perform private.ac_fail(400, 'commission_elsewhere', 'Commission is changed on its own page.');
+  end if;
   turning_on := (coalesce((p_changes ->> 'payments_on')::boolean, false) and not coalesce(before_row.payments_on, false))
              or (coalesce((p_changes ->> 'payouts_on')::boolean, false) and not coalesce(before_row.payouts_on, false));
   if turning_on and p_confirm is distinct from p_code then
@@ -888,7 +893,10 @@ begin
     provider         = case when p_changes ? 'provider' then p_changes ->> 'provider' else c.provider end,
     payments_on      = coalesce((p_changes ->> 'payments_on')::boolean, c.payments_on),
     payouts_on       = coalesce((p_changes ->> 'payouts_on')::boolean, c.payouts_on),
-    services         = coalesce(p_changes -> 'services', c.services),
+    services         = case when p_changes ? 'services' then
+                         (p_changes -> 'services') || case when c.services ? 'commission'
+                           then jsonb_build_object('commission', c.services -> 'commission') else '{}'::jsonb end
+                         else c.services end,
     min_price_minor  = case when p_changes ? 'min_price_minor' then (p_changes ->> 'min_price_minor')::bigint else c.min_price_minor end,
     payout_min_minor = coalesce((p_changes ->> 'payout_min_minor')::bigint, c.payout_min_minor),
     vat_bps          = coalesce((p_changes ->> 'vat_bps')::int, c.vat_bps),
@@ -900,6 +908,87 @@ begin
                            case when before_row.code is null then null else to_jsonb(before_row) end,
                            to_jsonb(after_row));
   return to_jsonb(after_row);
+end $$;
+
+-- What a country's coaches pay: its own table, or the standard one where it has
+-- none. {tiers: [[hours taught, basis points], ...], invited_bps}.
+create or replace function private.ac_commission_terms(p_country text)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select jsonb_build_object(
+    'tiers', coalesce(x.c -> 'tiers', '[[0, 2500], [20, 2000], [100, 1500]]'::jsonb),
+    'invited_bps', coalesce(x.c -> 'invited_bps', '1000'::jsonb))
+    from (select (select services -> 'commission' from academy_countries where code = p_country) as c) x
+$$;
+revoke all on function private.ac_commission_terms(text) from public, anon, authenticated;
+
+-- Change a country's commission. Lessons already held or booked keep the table
+-- they were booked under (lessons.commission_terms). It changes what every
+-- coach there is paid, so the country code is typed again as p_confirm.
+create or replace function public.academy_set_commission(p_code text, p_tiers jsonb, p_invited_bps int,
+                                                         p_confirm text default null)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  row_now   public.academy_countries;
+  was       jsonb;
+  terms     jsonb;
+  t         jsonb;
+  hours     numeric;
+  bps       numeric;
+  last_h    numeric;
+  last_bps  numeric;
+begin
+  if not private.academy_is('admin') then
+    perform private.ac_fail(403, 'staff_only', 'Only an academy admin can change commission.');
+  end if;
+  select * into row_now from academy_countries where code = p_code for update;
+  if row_now.code is null then
+    perform private.ac_fail(404, 'not_found', 'No such country.');
+  end if;
+  if p_tiers is null or jsonb_typeof(p_tiers) <> 'array' or jsonb_array_length(p_tiers) not between 1 and 6 then
+    perform private.ac_fail(400, 'invalid_tiers', 'Set between one and six rates.');
+  end if;
+  for t in select value from jsonb_array_elements(p_tiers) with ordinality order by ordinality loop
+    if jsonb_typeof(t) <> 'array' then
+      perform private.ac_fail(400, 'invalid_tiers', 'Each rate is hours taught and a percentage.');
+    end if;
+    if jsonb_array_length(t) <> 2 or jsonb_typeof(t -> 0) <> 'number' or jsonb_typeof(t -> 1) <> 'number' then
+      perform private.ac_fail(400, 'invalid_tiers', 'Each rate is hours taught and a percentage.');
+    end if;
+    hours := (t ->> 0)::numeric;
+    bps := (t ->> 1)::numeric;
+    if bps <> trunc(bps) or bps not between 0 and 5000 then
+      perform private.ac_fail(400, 'invalid_rate', 'A rate is between 0% and 50%.');
+    end if;
+    if last_h is null and hours <> 0 then
+      perform private.ac_fail(400, 'invalid_tiers', 'The first rate starts at 0 hours.');
+    end if;
+    if hours <> trunc(hours) or hours > 10000 or hours <= last_h then
+      perform private.ac_fail(400, 'invalid_tiers', 'Each rate starts at more whole hours than the one before it.');
+    end if;
+    if bps > last_bps then
+      perform private.ac_fail(400, 'rate_rises', 'A coach''s rate can''t go up as they teach more.');
+    end if;
+    last_h := hours;
+    last_bps := bps;
+  end loop;
+  if p_invited_bps is null or p_invited_bps not between 0 and 5000 then
+    perform private.ac_fail(400, 'invalid_rate', 'A rate is between 0% and 50%.');
+  end if;
+
+  was := private.ac_commission_terms(p_code);
+  terms := jsonb_build_object('tiers', p_tiers, 'invited_bps', p_invited_bps);
+  if terms = was then
+    perform private.ac_fail(400, 'nothing_to_change', 'Nothing to change.');
+  end if;
+  if p_confirm is distinct from p_code then
+    perform private.ac_fail(409, 'confirm_required',
+      format('Changing commission in %s needs the country code typed again to confirm.', p_code));
+  end if;
+
+  update academy_countries set services = services || jsonb_build_object('commission', terms)
+   where code = p_code returning * into row_now;
+  perform private.ac_audit('commission.set', 'country', p_code, was, terms);
+  return to_jsonb(row_now);
 end $$;
 
 -- Grant or remove a staff role. Global admins only; nobody removes their own
@@ -2242,6 +2331,10 @@ create table if not exists public.lessons (
   constraint no_double_booking exclude using gist
     (coach_id with =, during with &&) where (status in ('held', 'booked', 'completed', 'disputed'))
 );
+-- The commission table in force when the lesson was held: a later change never
+-- touches a lesson already booked. The coach's hours are still read at release,
+-- so a better rate they earn in between is theirs.
+alter table public.lessons add column if not exists commission_terms jsonb;
 create index if not exists lessons_student on public.lessons (student_id, lower(during));
 create index if not exists lessons_coach on public.lessons (coach_id, lower(during));
 create index if not exists lessons_status on public.lessons (status, upper(during));
@@ -2393,22 +2486,20 @@ create or replace function private.ac_lesson_price(p_hourly bigint, p_minutes in
 returns bigint language sql immutable as $$ select round(p_hourly * p_minutes / 60.0)::bigint $$;
 
 -- The commission on a lesson, from the coach's hours taught before it (spec
--- §3.7): the country's tiers, or the invited rate when the coach brought the
--- student in.
+-- §3.7): the table the lesson was booked under, or the invited rate when the
+-- coach brought the student in.
 create or replace function private.ac_commission_bps(p_lesson uuid)
 returns int language sql stable security definer set search_path = public, extensions as $$
   select case
-           when m.invited_by = l.coach_id then coalesce((ac.services -> 'commission' ->> 'invited_bps')::int, 1000)
-           else coalesce((select (t ->> 1)::int
-                            from jsonb_array_elements(coalesce(ac.services -> 'commission' -> 'tiers',
-                                                               '[[0, 2500], [20, 2000], [100, 1500]]'::jsonb)) t
+           when m.invited_by = l.coach_id then (x.terms ->> 'invited_bps')::int
+           else coalesce((select (t ->> 1)::int from jsonb_array_elements(x.terms -> 'tiers') t
                            where (t ->> 0)::numeric <= c.hours_taught
                            order by (t ->> 0)::numeric desc limit 1), 2500)
          end
     from lessons l
     join coaches c on c.profile_id = l.coach_id
     join academy_members m on m.profile_id = l.student_id
-    left join academy_countries ac on ac.code = l.country
+    cross join lateral (select coalesce(l.commission_terms, private.ac_commission_terms(l.country)) as terms) x
    where l.id = p_lesson
 $$;
 
@@ -2599,9 +2690,10 @@ begin
 
   hourly := case when p_kind = 'trial' then c.trial_price_minor else c.price_minor end;
   begin
-    insert into lessons (coach_id, student_id, kind, during, minutes, price_minor, currency, country, status, hold_until)
+    insert into lessons (coach_id, student_id, kind, during, minutes, price_minor, currency, country, status, hold_until,
+                         commission_terms)
     values (p_coach, me, p_kind, span, p_minutes, private.ac_lesson_price(hourly, p_minutes), c.currency, cty, 'held',
-            now() + interval '15 minutes')
+            now() + interval '15 minutes', private.ac_commission_terms(cty))
     returning * into l;
   exception when exclusion_violation then
     perform private.ac_fail(409, 'slot_unavailable', 'Someone has just taken that time. Choose another.');
@@ -5785,6 +5877,7 @@ revoke all on function public.academy_set_roles(boolean, boolean) from public, a
 revoke all on function public.academy_me() from public, anon;
 revoke all on function public.academy_profile(text) from public;
 revoke all on function public.academy_set_country(text, jsonb, text) from public, anon;
+revoke all on function public.academy_set_commission(text, jsonb, int, text) from public, anon;
 revoke all on function public.academy_set_staff(uuid, text, text, boolean) from public, anon;
 revoke all on function public.academy_audit_log(int, bigint) from public, anon;
 revoke all on function public.academy_waitlist_counts() from public, anon;
@@ -5816,6 +5909,7 @@ grant execute on function public.academy_set_roles(boolean, boolean) to authenti
 grant execute on function public.academy_me() to authenticated;
 grant execute on function public.academy_profile(text) to anon, authenticated;
 grant execute on function public.academy_set_country(text, jsonb, text) to authenticated;
+grant execute on function public.academy_set_commission(text, jsonb, int, text) to authenticated;
 grant execute on function public.academy_set_staff(uuid, text, text, boolean) to authenticated;
 grant execute on function public.academy_audit_log(int, bigint) to authenticated;
 grant execute on function public.academy_waitlist_counts() to authenticated;
