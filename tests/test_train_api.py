@@ -78,7 +78,7 @@ def test_reading_on_our_server(monkeypatch):
     assert client.get("/v1/train/reads").status_code == 401
     assert client.get("/v1/train/reads", headers=AUTH).json() == {"open": True}
     assert client.post("/v1/train/reads", json={"source": "lichess", "username": "ana"}, headers=AUTH).json() == {"status": "finding"}
-    assert log[-1][3] == {"p_source": "lichess", "p_username": "ana", "p_want": 20, "p_pace": "all", "p_replace": False}
+    assert log[-1][3] == {"p_source": "lichess", "p_username": "ana", "p_want": 50, "p_pace": "all", "p_replace": False}
     for wrong in ({"username": "a/../b"}, {"count": 500}, {"pace": "slow"}):
         assert client.post("/v1/train/reads", json={"source": "lichess", "username": "ana", **wrong}, headers=AUTH).status_code == 422
     assert client.delete("/v1/train/reads", headers=AUTH).status_code == 200
@@ -98,3 +98,34 @@ def test_the_goodbye_email():
 
     m = render({"template": "account_deleted", "to": "a@example.com", "data": {}})
     assert "deleted" in m["subject"] and "Deleted player" in m["text"]
+
+
+def test_nothing_is_replaced_by_a_player_who_isnt_there(monkeypatch):
+    import httpx
+
+    from routers import train
+
+    log = install(monkeypatch, {"train_read_start": {"status": "finding"}})
+    answers = {
+        "/api/user/ana": (200, {"count": {"all": 9}}), "/api/user/empty": (200, {"count": {"all": 0}}),
+        "/api/user/shut": (200, {"disabled": True}), "/pub/player/bo/games/archives": (200, {"archives": ["x"]}),
+        "/api/user/busy": (429, {}),
+    }
+
+    def site(request):
+        status, body = answers.get(request.url.path, (404, {}))
+        return httpx.Response(status, json=body)
+
+    monkeypatch.setattr(train, "TRANSPORT", httpx.MockTransport(site))
+    ask = lambda source, name, replace=True: client.post(  # noqa: E731
+        "/v1/train/reads", json={"source": source, "username": name, "replace": replace}, headers=AUTH)
+    for source, name, status, code in (("lichess", "typo", 404, "player_not_found"), ("lichess", "shut", 404, "player_not_found"),
+                                       ("chesscom", "typo", 404, "player_not_found"), ("lichess", "empty", 409, "no_games"),
+                                       ("lichess", "busy", 503, "site_unreachable")):
+        r = ask(source, name)
+        assert (r.status_code, r.json()["code"]) == (status, code)
+    assert log == []
+    assert ask("lichess", "ana").status_code == 200 and ask("chesscom", "Bo").status_code == 200
+    # A first read, or the same player again, deletes nothing: no check needed.
+    assert ask("lichess", "typo", replace=False).status_code == 200
+    assert len(log) == 3

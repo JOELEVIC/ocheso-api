@@ -16,6 +16,7 @@ from datetime import date
 from typing import Annotated, Optional
 from uuid import UUID
 
+import httpx
 from fastapi import APIRouter, Path, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from postgrest import APIError
@@ -26,6 +27,8 @@ from db import CallerDb, Refusal, UserDb, academy_call
 from schemas.train import BuyIn, FinishIn, GrantIn, PayLinkIn, PlaceIn, PlanIn, ReadIn, RecallIn, ShopIn
 
 log = logging.getLogger("ocheso.train")
+
+TRANSPORT: Optional[httpx.BaseTransport] = None   # tests put a MockTransport here
 
 router = APIRouter(prefix="/v1/train", tags=["Train"])
 
@@ -78,6 +81,24 @@ def forget_plan(db: UserDb):
     db.rpc("train_forget", {}).execute()
 
 
+def _must_play(source: str, username: str) -> None:
+    """Refuses unless the site knows this player and has a game of theirs."""
+    site = "Lichess" if source == "lichess" else "Chess.com"
+    url = f"https://lichess.org/api/user/{username}" if source == "lichess" else f"https://api.chess.com/pub/player/{username.lower()}/games/archives"
+    try:
+        with httpx.Client(timeout=8.0, transport=TRANSPORT, headers={"User-Agent": "Ocheso Train (+https://www.ocheso.com/train)"}) as http:
+            r = http.get(url)
+        found = r.json() if r.status_code == 200 else {}
+    except (httpx.HTTPError, ValueError):
+        r, found = None, {}
+    if r is not None and r.status_code in (404, 410) or found.get("disabled"):
+        raise Refusal(404, "We couldn't find that player. Check the spelling of the username. Nothing was replaced.", code="player_not_found")
+    if r is None or r.status_code != 200:
+        raise Refusal(503, f"We can't reach {site} right now, so nothing was replaced. Try again in a minute.", code="site_unreachable")
+    if not (found.get("archives") if source == "chesscom" else (found.get("count") or {}).get("all")):
+        raise Refusal(409, "That player has no games yet. Nothing was replaced.", code="no_games")
+
+
 @router.get("/reads", summary="How far our server is with your games")
 def reads(db: UserDb):
     return db.rpc("train_read", {}).execute().data
@@ -85,6 +106,10 @@ def reads(db: UserDb):
 
 @router.post("/reads", summary="Read your newest games on our server (agents/reading.py)")
 def start_read(body: ReadIn, db: UserDb):
+    # Replacing deletes the games and practice they had, so a mistyped name
+    # must be caught before that, not by the read that follows.
+    if body.replace:
+        _must_play(body.source, body.username)
     return db.rpc("train_read_start", {"p_source": body.source, "p_username": body.username, "p_want": body.count,
                                        "p_pace": body.pace, "p_replace": body.replace}).execute().data
 
