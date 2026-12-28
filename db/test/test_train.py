@@ -276,6 +276,16 @@ check("...but more time is", "reference" in ask("select train_buy('all', 30, 'NG
 c = ask(f"select train_admin_customer('{BUYER}')", SUPPORT)
 g = next(x for x in c["grants"] if x["bundle"] == "all")
 check("the console shows what was paid", g["source"] == "purchase" and g["paid"]["amount_minor"] == 2000000 and g["paid"]["refund"] is None, g)
+check("...and that no paid level was played", g["played"] == {"levels": 0, "first": None}, g)
+sql(f"insert into train_runs (user_id, room, level, score, passed, day, at) select '{BUYER}', 'shots', n, 6, true, current_date, now() + make_interval(secs => n)"
+    " from generate_series(1, 5) n")
+sql(f"insert into train_runs (user_id, room, level, score, passed, day, at) values ('{BUYER}', 'shots', 6, 6, true, current_date, now() - interval '9 days')")
+played = [x for x in ask(f"select train_admin_customer('{BUYER}')", SUPPORT)["grants"] if x["id"] == g["id"]][0]["played"]
+check("only paid levels finished since the purchase count", played["levels"] == 2 and played["first"], played)
+sql(f"update train_grants set revoked_at = now() - interval '1 second' where id = '{g['id']}'")
+check("...and only while the pass was open", [x for x in ask(f"select train_admin_customer('{BUYER}')", SUPPORT)["grants"] if x["id"] == g["id"]][0]["played"]["levels"] == 0)
+sql(f"update train_grants set revoked_at = null where id = '{g['id']}'")
+sql(f"delete from train_runs where user_id = '{BUYER}' and level < 7 and room = 'shots'")
 denied("support can't refund", f"select train_admin_refund('{g['id']}')", SUPPORT, "staff_only")
 r = ask(f"select train_admin_refund('{g['id']}')", ADMIN)
 check("a refund closes the pass", r["amount_minor"] == 2000000 and days_left(BUYER, "all") == "", r)

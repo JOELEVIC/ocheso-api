@@ -418,6 +418,15 @@ begin
                         from (select * from train_recalls where user_id = me order by day desc limit 30) r), '[]'::jsonb));
 end $$;
 
+-- Did this person train that day, in either way?
+create or replace function private.train_active(p_user uuid, p_day date)
+returns boolean language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  return exists (select 1 from train_runs where user_id = p_user and day = p_day)
+      or exists (select 1 from train_days where user_id = p_user and day = p_day and tried > 0);
+end $$;
+revoke all on function private.train_active(uuid, date) from public, anon, authenticated;
+
 -- Everything the rooms page shows. For a visitor: the rooms, and level 1 open.
 create or replace function public.train_home(p_day date default null)
 returns jsonb language plpgsql security definer set search_path = public, extensions as $$
@@ -440,9 +449,10 @@ begin
      where rank <= 3
     on conflict do nothing;
     select rooms into picks from train_plans where user_id = me and day = d;
-    -- The streak: days in a row with a finished level, today or up to yesterday.
-    c := case when exists (select 1 from train_runs where user_id = me and day = d) then d else d - 1 end;
-    while exists (select 1 from train_runs where user_id = me and day = c) loop
+    -- The streak: days in a row, today or up to yesterday, with a finished level
+    -- or a position from the player's own games (train_days, db/train_plan.sql).
+    c := case when private.train_active(me, d) then d else d - 1 end;
+    while private.train_active(me, c) loop
       n := n + 1;
       c := c - 1;
     end loop;
@@ -452,6 +462,9 @@ begin
     'free_levels', private.train_free_levels(),
     'per_level', private.train_per_level(), 'pass', private.train_pass(),
     'streak', n,
+    -- For a device that has practice it hasn't sent yet: it counts the streak from both.
+    'level_days', coalesce((select jsonb_agg(day order by day) from (select distinct day from train_runs
+                                                                      where user_id = me and day > d - 400) x), '[]'::jsonb),
     'rooms', (select jsonb_agg(jsonb_build_object(
         'key', k.key, 'name', k.name,
         'access', case when me is not null then private.train_access(me, k.key) end,
@@ -462,7 +475,8 @@ begin
                      from generate_series(1, k.levels) l)) order by k.position)
       from train_rooms k),
     'week', (select jsonb_agg(jsonb_build_object('day', g::date,
-                      'runs', (select count(*) from train_runs r where r.user_id = me and r.day = g::date)) order by g)
+                      'runs', (select count(*) from train_runs r where r.user_id = me and r.day = g::date),
+                      'tried', coalesce((select t.tried from train_days t where t.user_id = me and t.day = g::date), 0)) order by g)
                from generate_series(d - 6, d, interval '1 day') g),
     'today', case when picks is not null then (select jsonb_agg(jsonb_build_object('room', p.room,
                       'done', exists (select 1 from train_runs r where r.user_id = me and r.day = d and r.room = p.room)) order by p.i)
@@ -507,6 +521,12 @@ returns jsonb language sql stable security definer set search_path = public, ext
                         'created_at', g.created_at, 'ends_at', g.ends_at, 'revoked_at', g.revoked_at,
                         'granted_by', (select username from profiles where id = g.granted_by),
                         'revoked_by', (select username from profiles where id = g.revoked_by),
+                        -- What the right to a refund turns on: levels past the free ones,
+                        -- in this bundle, finished while this pass was open.
+                        'played', (select jsonb_build_object('levels', count(*), 'first', min(r.at)) from train_runs r
+                                    where r.user_id = g.user_id and r.room = any (b.rooms)
+                                      and r.level > private.train_free_levels()
+                                      and r.at between g.created_at and least(g.revoked_at, g.ends_at, 'infinity')),
                         'paid', (select jsonb_build_object('reference', p.reference, 'amount_minor', p.charge_minor,
                                           'currency', p.currency, 'days', o.days, 'mode', p.mode, 'provider', p.provider,
                                           'refund', (select f.status from private.academy_refunds f where f.payment_id = p.id

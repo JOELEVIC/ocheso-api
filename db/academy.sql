@@ -4579,8 +4579,8 @@ begin
     perform private.ac_fail(400, 'invalid_deadline', 'Set a date between a week and two years from now.');
   end if;
   now_v := private.ac_goal_value(me, p_metric, p_pool);
-  if p_metric = 'level' and (p_target is null or p_target not between 1 and 20) then
-    perform private.ac_fail(400, 'invalid_goal', 'Levels run from 1 to 20.');
+  if p_metric = 'level' and (p_target is null or p_target not between 1 and 10) then
+    perform private.ac_fail(400, 'invalid_goal', 'Levels run from 1 to 10.');
   end if;
   if p_metric in ('index', 'ocheso_rating', 'fide_rating') and (p_target is null or p_target not between 400 and 3000) then
     perform private.ac_fail(400, 'invalid_goal', 'Aim for a rating between 400 and 3000.');

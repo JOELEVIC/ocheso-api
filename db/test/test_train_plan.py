@@ -178,6 +178,18 @@ check("a bundle that has ended gives nothing extra", ask("select train_read()", 
 sql(f"insert into train_grants (user_id, bundle, ends_at) select '{FAY}', key, now() + interval '9 days' from train_bundles limit 1")
 check("with a bundle, more each day and further back", (lambda v: (v["a_day"], v["most"]))(ask("select train_read()", FAY)) == (5, 200))
 check("...and the read asks for them all", ask(start.format("lichess", "fay", 50), FAY)["want"] == 50 and ask("select train_read_stop()", FAY)["read"]["status"] == "stopped")
+
+# One streak, however the day was trained.
+GIA = person("plan_gia")
+D = "(now() at time zone 'utc')::date"
+sql(f"insert into train_runs (user_id, room, level, score, passed, day) select '{GIA}', 'shots', 1, 5, true, {D} - n from unnest(array[0, 2, 5]) n")
+sql(f"insert into train_books (user_id, id, source, username) values ('{GIA}', gen_random_uuid(), 'lichess', 'gia')")
+sql(f"insert into train_days (user_id, day, tried, solved, rev) values ('{GIA}', {D} - 1, 3, 2, 1), ('{GIA}', {D} - 3, 0, 0, 1)")
+home = ask("select train_home()", GIA)
+check("a level one day and practice the next is one streak", home["streak"] == 3, home["streak"])
+check("...an empty day breaks it, and the week shows both kinds", [(d["runs"], d["tried"]) for d in home["week"]]
+      == [(0, 0), (1, 0), (0, 0), (0, 0), (1, 0), (0, 3), (1, 0)], home["week"])
+check("the days with a level are listed", home["level_days"] == [day(-5), day(-2), day(0)], home["level_days"])
 sql("update private.train_read_settings set all_day = 3")
 sql(f"insert into train_read_days (user_id, day, games) values ('{ANA}', (now() at time zone 'utc')::date, 3)")
 ask(start.format("chesscom", "dan", 5), DAN)

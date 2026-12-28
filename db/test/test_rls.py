@@ -140,6 +140,8 @@ ANON_CALLABLE = {"get_roster", "get_tournament", "get_results", "server_now",
                  "academy_content", "academy_article", "academy_events", "academy_coach_reviews",
                  # train.sql: the rooms, and level 1 for a visitor.
                  "train_home", "train_level", "train_shop",
+                 # What a referral code gives, before signing in (wrong guesses are limited).
+                 "train_code",
                  # train_plan.sql: the games reader's signed dispatcher.
                  "train_call"}
 check(
