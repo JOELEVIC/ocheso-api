@@ -129,3 +129,21 @@ def test_nothing_is_replaced_by_a_player_who_isnt_there(monkeypatch):
     # A first read, or the same player again, deletes nothing: no check needed.
     assert ask("lichess", "typo", replace=False).status_code == 200
     assert len(log) == 3
+
+
+def test_referral_codes(monkeypatch):
+    gives = {"ok": True, "code": "OPEN30", "bundle": "all", "days": 30}
+    log = install(monkeypatch, {"train_code": gives, "train_code_use": {"ok": False, "says": "That code has ended."},
+                                "train_admin_code": {"codes": []}})
+    assert client.get("/v1/train/codes/open30").json() == {k: v for k, v in gives.items() if k != "ok"}
+    assert client.post("/v1/train/codes/open30").status_code == 401
+    r = client.post("/v1/train/codes/open30", headers=AUTH)
+    assert (r.status_code, r.json()["code"], r.json()["detail"]) == (404, "code_refused", "That code has ended.")
+    assert client.post("/v1/train/admin/codes", headers=AUTH, json={"code": "OPEN30", "bundle": "all", "days": 30}).status_code == 200
+    # Only what was named, so nothing else about the code changes.
+    assert log[-1][2:] == ("train_admin_code", {"p_code": "OPEN30", "p_change": {"bundle": "all", "days": 30}, "p_new": True})
+    assert client.patch("/v1/train/admin/codes/OPEN30", headers=AUTH, json={"active": False, "days": None}).status_code == 200
+    assert log[-1][3] == {"p_code": "OPEN30", "p_change": {"active": False, "days": None}, "p_new": False}
+    for wrong in ({"off": 100}, {"days": 0}, {"used": 0}, {"max_uses": 0}):
+        assert client.patch("/v1/train/admin/codes/OPEN30", headers=AUTH, json=wrong).status_code == 422
+    assert client.post("/v1/train/admin/codes", headers=AUTH, json={"code": "a b c"}).status_code == 422

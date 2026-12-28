@@ -9,6 +9,8 @@
 --   train_rooms     the seven rooms
 --   train_bundles   what can be sold or given: a named set of rooms
 --   train_grants    who holds a bundle, until when, and who gave it
+--   train_codes     referral codes: what each gives, and to how many
+--   train_code_uses who used which
 --   train_shops     where bundles are sold, in which currency, and whether now
 --   train_prices    what a bundle costs there, for 30 days or a year
 --   train_orders    what each bundle payment (public.payments) bought
@@ -62,7 +64,7 @@ insert into public.train_bundles (key, name, line, rooms, position) values
   ('attack',  'Attack',     'See the winning shot and finish the game.',          '{shots,mates}', 1),
   ('defence', 'Defence',    'Stop giving points away.',                            '{safe,replay,holds}', 2),
   ('depth',   'Depth',      'Convert endings and see further ahead.',              '{endings,blind}', 3),
-  ('all',     'Every room', 'All seven rooms, every level.',
+  ('all',     'Everything', 'All seven exercises, every level.',
    '{shots,mates,safe,replay,holds,endings,blind}', 4)
 on conflict (key) do update set name = excluded.name, line = excluded.line, rooms = excluded.rooms,
                                 position = excluded.position;
@@ -96,6 +98,36 @@ create table if not exists public.train_grants (
   check (ends_at is null or ends_at > starts_at)
 );
 create index if not exists train_grants_user on public.train_grants (user_id) where revoked_at is null;
+
+-- Referral codes. Staff write them in /train/admin and choose what they give:
+-- a bundle, a lower price, or both, for so many days from the day it is used.
+-- A grant that came from one names it (its source stays 'staff').
+create table if not exists public.train_codes (
+  code        text primary key check (code ~ '^[A-Z0-9][A-Z0-9_-]{2,23}$'),
+  note        text check (char_length(note) <= 300),
+  bundle      text references public.train_bundles(key),
+  open_all    boolean not null default false,
+  off         int not null default 0 check (off between 0 and 90),   -- percent off every bundle
+  days        int check (days between 1 and 3650),                   -- null: no end
+  new_only    boolean not null default false,                        -- accounts made in the last week
+  max_uses    int check (max_uses between 1 and 1000000),
+  closes_at   timestamptz,                                           -- nobody can use it after this
+  active      boolean not null default true,
+  used        int not null default 0,                                -- stays when an account is deleted
+  created_by  uuid references public.profiles(id) on delete set null,
+  created_at  timestamptz not null default now(),
+  check (bundle is not null or off > 0)
+);
+create table if not exists public.train_code_uses (
+  code       text not null references public.train_codes(code),
+  user_id    uuid not null references public.profiles(id) on delete cascade,
+  off        int not null default 0,             -- as it was that day: a later change is for later people
+  off_until  timestamptz,                        -- null: no end
+  at         timestamptz not null default now(),
+  primary key (code, user_id)
+);
+create index if not exists train_code_uses_user on public.train_code_uses (user_id);
+alter table public.train_grants add column if not exists code text references public.train_codes(code);
 
 -- Prices (decided 25 Dec 2026). '*' is everywhere without a row of its own:
 -- the price is shown there, but nothing can be bought until that country has a
@@ -228,7 +260,7 @@ declare t text;
 begin
   foreach t in array array['train_recalls', 'train_rooms', 'train_bundles', 'train_items', 'train_grants', 'train_runs', 'train_plans',
                           'train_shops', 'train_prices', 'train_orders', 'train_pay_pages', 'train_pay_links',
-                          'train_link_payments'] loop
+                          'train_link_payments', 'train_codes', 'train_code_uses'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('revoke all on public.%I from public, anon, authenticated', t);
   end loop;
@@ -471,7 +503,7 @@ returns jsonb language sql stable security definer set search_path = public, ext
                         'reached', private.train_reached(p.id, k.key), 'access', private.train_access(p.id, k.key)) order by k.position)
                 from train_rooms k),
     'grants', coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'bundle', g.bundle, 'name', b.name,
-                        'active', private.train_grant_active(g), 'open_all', g.open_all, 'source', g.source, 'note', g.note,
+                        'active', private.train_grant_active(g), 'open_all', g.open_all, 'source', g.source, 'code', g.code, 'note', g.note,
                         'created_at', g.created_at, 'ends_at', g.ends_at, 'revoked_at', g.revoked_at,
                         'granted_by', (select username from profiles where id = g.granted_by),
                         'revoked_by', (select username from profiles where id = g.revoked_by),
@@ -567,7 +599,18 @@ begin
                      'display_name', p.display_name, 'name', b.name, 'open_all', g.open_all, 'ends_at', g.ends_at,
                      'created_at', g.created_at) order by g.created_at desc)
                   from (select * from train_grants x where private.train_grant_active(x) order by created_at desc limit 20) g
-                  join profiles p on p.id = g.user_id join train_bundles b on b.key = g.bundle), '[]'::jsonb));
+                  join profiles p on p.id = g.user_id join train_bundles b on b.key = g.bundle), '[]'::jsonb),
+    'codes', coalesce((select jsonb_agg(to_jsonb(c) - 'created_by' || jsonb_build_object(
+                     'made_by', (select username from profiles where id = c.created_by),
+                     -- Who went on to pay, after using it.
+                     'bought', (select count(distinct o.user_id) from train_code_uses u join train_orders o on o.user_id = u.user_id
+                                  join payments p on p.id = o.payment_id
+                                 where u.code = c.code and p.mode = 'live' and p.paid_at > u.at),
+                     'people', (select coalesce(jsonb_agg(jsonb_build_object('user_id', x.user_id, 'username', p.username,
+                                         'display_name', p.display_name, 'at', x.at) order by x.at desc), '[]'::jsonb)
+                                  from (select * from train_code_uses u where u.code = c.code order by u.at desc limit 10) x
+                                  join profiles p on p.id = x.user_id)) order by c.active desc, c.created_at desc)
+                  from train_codes c), '[]'::jsonb));
 end $$;
 
 create or replace function public.train_admin_customer(p_user uuid)
@@ -634,6 +677,151 @@ begin
 end $$;
 
 -- -----------------------------------------------------------------------------
+-- Referral codes: written by staff, used once by each account
+-- -----------------------------------------------------------------------------
+create or replace function private.train_code_key(p text)
+returns text language sql immutable as $$ select upper(regexp_replace(coalesce(p, ''), '\s', '', 'g')) $$;
+
+-- Null when it can be used, otherwise why not.
+create or replace function private.train_code_closed(c public.train_codes)
+returns text language sql stable as $$
+  select case when c.code is null or not c.active then 'We don''t know that code. Check the spelling.'
+              when c.closes_at <= now() then 'That code has ended.'
+              when c.used >= c.max_uses then 'That code has been used as many times as it can be.' end
+$$;
+
+create or replace function private.train_code_gives(c public.train_codes)
+returns jsonb language sql stable security definer set search_path = public, extensions as $$
+  select jsonb_build_object('code', c.code, 'bundle', c.bundle, 'name', (select name from train_bundles where key = c.bundle),
+                            'open_all', c.open_all, 'off', c.off, 'days', c.days, 'new_only', c.new_only)
+$$;
+
+-- What a code gives, for someone who hasn't signed in yet. Answers rather than
+-- raises when there is none, so that wrong guesses stay counted.
+create or replace function public.train_code(p_code text)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  c   public.train_codes;
+  why text;
+begin
+  select * into c from train_codes where code = private.train_code_key(p_code);
+  why := private.train_code_closed(c);
+  if why is not null then
+    perform private.throttle('train-code-look', 300, 3600);
+    return jsonb_build_object('ok', false, 'says', why);
+  end if;
+  return private.train_code_gives(c) || '{"ok": true}';
+end $$;
+
+create or replace function public.train_code_use(p_code text)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  me    uuid := auth.uid();
+  c     public.train_codes;
+  mine  public.profiles;
+  why   text;
+  ends  timestamptz;
+  given boolean := false;
+begin
+  select * into mine from profiles where id = me and kind = 'account' and closed_at is null;
+  if mine.id is null then
+    perform private.ac_fail(401, 'sign_in', 'Sign in to use a code.');
+  end if;
+  perform private.throttle('train-code:' || me, 20, 3600);
+  select * into c from train_codes where code = private.train_code_key(p_code) for update;
+  -- Asked twice (a slow connection, the same link again): the same answer, nothing more.
+  if exists (select 1 from train_code_uses where code = c.code and user_id = me) then
+    return private.train_code_gives(c) || jsonb_build_object('ok', true, 'again', true,
+      'ends_at', (select max(g.ends_at) from train_grants g where g.user_id = me and g.code = c.code));
+  end if;
+  why := private.train_code_closed(c);
+  if why is null and c.new_only and mine.created_at < now() - interval '7 days' then
+    why := 'That code is for new accounts only.';
+  end if;
+  if why is not null then
+    return jsonb_build_object('ok', false, 'says', why);
+  end if;
+
+  if c.bundle is not null then
+    perform pg_advisory_xact_lock(hashtextextended('train-grant:' || me::text, 0));
+    given := not exists (select 1 from train_grants g join train_bundles h on h.key = g.bundle join train_bundles w on w.key = c.bundle
+                          where g.user_id = me and private.train_grant_active(g) and g.ends_at is null
+                            and h.rooms @> w.rooms and (g.open_all or not c.open_all));
+    -- Not spent on someone it would do nothing for.
+    if not given and c.off = 0 then
+      return jsonb_build_object('ok', false, 'says', 'Your account already opens everything this code gives.');
+    end if;
+    if given then
+      -- From the end of the pass they have, so nothing they paid for is lost.
+      select make_interval(days => c.days) + greatest(now(), coalesce(max(g.ends_at), now())) into ends
+        from train_grants g where g.user_id = me and g.bundle = c.bundle and private.train_grant_active(g);
+      insert into train_grants (user_id, bundle, ends_at, open_all, code) values (me, c.bundle, ends, c.open_all, c.code);
+    end if;
+  end if;
+  insert into train_code_uses (code, user_id, off, off_until) values (c.code, me, c.off, now() + make_interval(days => c.days));
+  update train_codes set used = used + 1 where code = c.code;
+  return private.train_code_gives(c) || jsonb_build_object('ok', true, 'again', false, 'ends_at', ends);
+end $$;
+
+-- The best percent off someone's codes give them today.
+create or replace function private.train_off(p_user uuid)
+returns int language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(max(off), 0) from train_code_uses where user_id = p_user and (off_until is null or off_until > now())
+$$;
+
+-- A price with that taken off: whole francs, and never under what the
+-- payment companies accept.
+create or replace function private.train_price(p_minor bigint, p_off int, p_currency text)
+returns bigint language sql immutable as $$
+  select case when p_off = 0 then p_minor
+              when p_currency in ('XAF', 'NGN') then least(p_minor, greatest(10000, (ceil(p_minor * (100 - p_off) / 10000.0) * 100)::bigint))
+              else greatest(1, ceil(p_minor * (100 - p_off) / 100.0)::bigint) end
+$$;
+
+-- Write a new code, or change one. Only what p_change names changes, and only
+-- for the people who use it from now on.
+create or replace function public.train_admin_code(p_code text, p_change jsonb, p_new boolean default false)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare
+  k    text := private.train_code_key(p_code);
+  old  public.train_codes;
+  c    public.train_codes;
+  want jsonb;
+begin
+  perform private.train_staff(true);
+  if k !~ '^[A-Z0-9][A-Z0-9_-]{2,23}$' then
+    perform private.ac_fail(400, 'bad_code', 'A code is 3 to 24 letters and numbers, with - or _ if you like.');
+  end if;
+  select * into old from train_codes where code = k for update;
+  if p_new and old.code is not null then
+    perform private.ac_fail(409, 'code_taken', 'That code exists already. Change it below, or choose another.');
+  elsif not p_new and old.code is null then
+    perform private.ac_fail(404, 'no_such_code', 'There is no such code.');
+  end if;
+  select coalesce(jsonb_object_agg(key, value), '{}') into want from jsonb_each(coalesce(p_change, '{}'))
+   where key in ('note', 'bundle', 'open_all', 'off', 'days', 'new_only', 'max_uses', 'closes_at', 'active');
+  c := jsonb_populate_record(case when p_new then null::public.train_codes else old end,
+         case when p_new then '{"open_all": false, "off": 0, "new_only": false, "active": true, "used": 0}'::jsonb else '{}' end || want);
+  if c.bundle is not null and not exists (select 1 from train_bundles where key = c.bundle and active) then
+    perform private.ac_fail(400, 'no_such_bundle', 'There is no such bundle.');
+  end if;
+  if c.bundle is null and coalesce(c.off, 0) = 0 then
+    perform private.ac_fail(400, 'gives_nothing', 'Choose what the code gives: a bundle, a lower price, or both.');
+  end if;
+  c.open_all := c.open_all and c.bundle is not null;
+  if p_new then
+    insert into train_codes (code, note, bundle, open_all, off, days, new_only, max_uses, closes_at, active, created_by)
+    values (k, nullif(btrim(c.note), ''), c.bundle, c.open_all, c.off, c.days, c.new_only, c.max_uses, c.closes_at, c.active, auth.uid());
+  else
+    update train_codes set note = nullif(btrim(c.note), ''), bundle = c.bundle, open_all = c.open_all, off = c.off, days = c.days,
+           new_only = c.new_only, max_uses = c.max_uses, closes_at = c.closes_at, active = c.active where code = k;
+  end if;
+  perform private.ac_audit('train.code', 'train_code', k, case when not p_new then to_jsonb(old) end,
+                           (select to_jsonb(x) from train_codes x where x.code = k));
+  return public.train_admin();
+end $$;
+
+-- -----------------------------------------------------------------------------
 -- Buying a bundle: a pass that ends by itself, never a subscription
 -- -----------------------------------------------------------------------------
 -- The price where someone is. Staff may look at any country's.
@@ -642,13 +830,16 @@ create or replace function public.train_shop(p_country text default null, p_exac
 returns jsonb language sql stable security definer set search_path = public, extensions as $$
   select jsonb_build_object('country', h.country, 'currency', h.currency, 'on_sale', h.on_sale, 'provider', h.provider, 'pay_by', h.pay_by,
     'staff', auth.uid() is not null and private.academy_is('support'),
+    'off', o.off,
     -- payable: with payment links, a price without a link can only be looked at.
-    'prices', (select coalesce(jsonb_agg(jsonb_build_object('bundle', t.bundle, 'days', t.days, 'amount_minor', t.amount_minor,
+    'prices', (select coalesce(jsonb_agg(jsonb_build_object('bundle', t.bundle, 'days', t.days,
+                                'amount_minor', private.train_price(t.amount_minor, o.off, h.currency), 'full_minor', t.amount_minor,
                                 'payable', h.pay_by = 'checkout' or exists (select 1 from train_pay_links k
                                               where k.country = h.country and k.amount_minor = t.amount_minor))
                                 order by b.position, t.days), '[]'::jsonb)
                  from train_prices t join train_bundles b on b.key = t.bundle where t.country = h.country and b.active))
-    from train_shops h
+    -- A payment link takes one set amount, so a code's lower price needs the checkout.
+    from train_shops h, lateral (select case when h.pay_by = 'link' then 0 else private.train_off(auth.uid()) end as off) o
    where h.is_default
       or (h.country = p_country
           -- Staff may look at any shop by name, shown or not.
@@ -701,9 +892,11 @@ begin
   if exists (select 1 from train_grants g join train_bundles h on h.key = g.bundle join train_bundles w on w.key = p_bundle
               where g.user_id = me and private.train_grant_active(g)
                 and ((g.bundle = w.key and g.ends_at is null) or (g.bundle <> w.key and h.rooms @> w.rooms))) then
-    perform private.ac_fail(409, 'already_yours', 'Your bundle already opens these rooms.');
+    perform private.ac_fail(409, 'already_yours', 'Your bundle already opens these exercises.');
   end if;
-  if shop.pay_by = 'link' then
+  if shop.pay_by <> 'link' then
+    price := private.train_price(price, private.train_off(me), shop.currency);
+  else
     select k.link_id into link from train_pay_links k where k.country = shop.country and k.amount_minor = price;
     if link is null then
       perform private.ac_fail(409, 'no_link', 'That one can''t be paid for yet. Try again later, or write to us.');
@@ -1117,8 +1310,10 @@ begin
     execute format('revoke all on function %s from public, anon, authenticated', f.sig);
   end loop;
 end $$;
-grant execute on function public.train_home(date), public.train_level(text, int), public.train_shop(text, boolean) to anon, authenticated;
+grant execute on function public.train_home(date), public.train_level(text, int), public.train_shop(text, boolean),
+                          public.train_code(text) to anon, authenticated;
 grant execute on function public.train_finish(text, int, jsonb, date), public.train_recall(date, int), public.train_admin(text),
+                          public.train_code_use(text), public.train_admin_code(text, jsonb, boolean),
                           public.train_admin_customer(uuid),
                           public.train_admin_grant(uuid, text, int, boolean, text),
                           public.train_admin_revoke(uuid), public.train_buy(text, int, text), public.train_payment(text),

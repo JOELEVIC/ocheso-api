@@ -24,7 +24,7 @@ from postgrest import APIError
 from academy import fapshi, money, paylinks, paystack
 from config import settings
 from db import CallerDb, Refusal, UserDb, academy_call
-from schemas.train import BuyIn, FinishIn, GrantIn, PayLinkIn, PlaceIn, PlanIn, ReadIn, RecallIn, ShopIn
+from schemas.train import BuyIn, CodeIn, FinishIn, GrantIn, NewCodeIn, PayLinkIn, PlaceIn, PlanIn, ReadIn, RecallIn, ShopIn
 
 log = logging.getLogger("ocheso.train")
 
@@ -117,6 +117,30 @@ def start_read(body: ReadIn, db: UserDb):
 @router.delete("/reads", summary="Stop reading; what is read stays")
 def stop_read(db: UserDb):
     return db.rpc("train_read_stop", {}).execute().data
+
+
+# -----------------------------------------------------------------------------
+# Referral codes: staff write them, each account uses one once. The database
+# answers {ok: false, says} for a code that won't do, instead of raising: a
+# raise would undo the count of wrong guesses.
+# -----------------------------------------------------------------------------
+Code = Annotated[str, Path(min_length=1, max_length=60)]
+
+
+def _code(answer: dict) -> dict:
+    if not answer.pop("ok"):
+        raise Refusal(404, answer["says"], code="code_refused")
+    return answer
+
+
+@router.get("/codes/{code}", summary="What a referral code gives")
+def code(code: Code, db: CallerDb):
+    return _code(db.rpc("train_code", {"p_code": code}).execute().data)
+
+
+@router.post("/codes/{code}", summary="Use a referral code on this account, once")
+def use_code(code: Code, db: UserDb):
+    return _code(db.rpc("train_code_use", {"p_code": code}).execute().data)
 
 
 # -----------------------------------------------------------------------------
@@ -268,6 +292,21 @@ def admin_refund(grant_id: UUID, db: UserDb):
 @router.post("/admin/grants/{grant_id}/refund-sent", summary="A mobile money refund was sent by hand (admin)")
 def admin_refund_sent(grant_id: UUID, db: UserDb):
     return db.rpc("train_admin_refund_sent", {"p_grant": str(grant_id)}).execute().data
+
+
+def _save_code(db, code: str, body: CodeIn, new: bool) -> dict:
+    change = body.model_dump(mode="json", exclude_unset=True, exclude={"code"})
+    return {**db.rpc("train_admin_code", {"p_code": code, "p_change": change, "p_new": new}).execute().data, "modes": _modes()}
+
+
+@router.post("/admin/codes", summary="Write a referral code (admin)")
+def admin_code_new(body: NewCodeIn, db: UserDb):
+    return _save_code(db, body.code, body, True)
+
+
+@router.patch("/admin/codes/{code}", summary="Change a referral code, or switch it off (admin)")
+def admin_code(code: Code, body: CodeIn, db: UserDb):
+    return _save_code(db, code, body, False)
 
 
 @router.post("/admin/shops/{country}", summary="Change a shop: its prices, who sees it, whether it sells (admin)")

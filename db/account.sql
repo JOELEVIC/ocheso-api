@@ -125,6 +125,7 @@ begin
   delete from train_runs where user_id = me;
   delete from train_plans where user_id = me;
   delete from train_recalls where user_id = me;
+  delete from train_code_uses where user_id = me;
   -- (train_read_days stays: how many games were read that day, for the shared ceiling.)
   update train_grants set revoked_at = coalesce(revoked_at, now()), note = null where user_id = me;
   delete from train_grants g where g.user_id = me and not exists (select 1 from train_orders o where o.grant_id = g.id);

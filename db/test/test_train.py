@@ -267,7 +267,7 @@ sql("update academy_countries set vat_bps = 750 where code = 'NG'")
 o3 = ask("select train_buy('all', 365, 'NG')", BUYER)
 settle(o3["reference"], 2000000, fees=30000)
 sql("update academy_countries set vat_bps = 0 where code = 'NG'")
-check("every room for a year, VAT inside the price", days_left(BUYER, "all") == "365"
+check("everything for a year, VAT inside the price", days_left(BUYER, "all") == "365"
       and books(o3["reference"]) == {"provider_clearing": 1970000, "provider_fees": 30000, "platform_revenue": -1860465, "vat_payable": -139535},
       books(o3["reference"]))
 denied("nothing to buy when every room is theirs", "select train_buy('depth', 30, 'NG')", BUYER, "already_yours")
@@ -437,6 +437,90 @@ denied("customers can't call the settling", "select private.train_link_settle(1,
 denied("nor read the payments", "select * from train_link_payments", JOEL, "permission denied")
 ask("select train_admin_pay_by('CM', 'checkout')", ADMIN)
 check("back to the checkout, the links kept", ask("select train_buy('all', 30, 'CM')", JOEL)["provider"] == "fapshi" and cm()["links"][0]["url"].endswith(LK2))
+# Referral codes.
+def code_save(code: str, new: bool = True, **change) -> str:
+    return f"select train_admin_code('{code}', '{json.dumps(change)}', {str(new).lower()})"
+
+
+def use(code: str, who: str) -> dict:
+    return ask(f"select train_code_use('{code}')", who)
+
+
+def the_code(code: str) -> dict:
+    return next(x for x in ask("select train_admin()", ADMIN)["codes"] if x["code"] == code)
+
+
+NEW, NEW2, NEW3, OLD, GUESS = (person(t, f"Code {t}") for t in ("cnew", "cnew2", "cnew3", "cold", "cguess"))
+sql(f"update profiles set created_at = now() - interval '8 days' where id = '{OLD}'")
+denied("support can't write a code", code_save("OPEN30", bundle="all", days=30), SUPPORT, "staff_only")
+denied("nor can a customer", code_save("OPEN30", bundle="all", days=30), NEW, "staff_only")
+denied("a visitor can't use one", "select train_code_use('OPEN30')", ANON, "permission denied")
+denied("nobody reads the table", "select * from train_codes", NEW, "permission denied")
+for name, change, says in (("nothing", {}, "gives_nothing"), ("a bundle nobody has", {"bundle": "nope"}, "no_such_bundle"),
+                           ("everything free of charge by discount", {"off": 100}, "check"), ("no days at all", {"off": 10, "days": 0}, "check")):
+    denied(f"a code that gives {name} is refused", code_save("BAD-1", **change), ADMIN, says)
+denied("a code is letters and numbers", code_save("no!", bundle="all"), ADMIN, "bad_code")
+ask(code_save("open 30", bundle="all", days=30, open_all=True, new_only=True, max_uses=2, note="Buea club"), ADMIN)
+c = the_code("OPEN30")
+check("an admin writes a code as they please", (c["bundle"], c["days"], c["open_all"], c["max_uses"], c["used"], c["active"], c["made_by"])
+      == ("all", 30, True, 2, 0, True, "train_admin"), c)
+denied("the same one can't be written twice", code_save("Open30", bundle="all"), ADMIN, "code_taken")
+denied("only one that exists can be changed", code_save("NOPE30", False, active=False), ADMIN, "no_such_code")
+g = ask("select train_code(' open30 ')", ANON)
+check("a visitor sees what it gives, not who it is for", (g["ok"], g["name"], g["days"], g["open_all"]) == (True, "Everything", 30, True)
+      and "note" not in g and "used" not in g, g)
+check("an unknown code is an answer, not an error", ask("select train_code('WHAT')", ANON) == {"ok": False, "says": "We don't know that code. Check the spelling."})
+g = use("open30", NEW)
+check("used: every level is open at once", g["ok"] and not g["again"] and g["ends_at"] and days_left(NEW, "all") == "30"
+      and len(ask("select train_level('endings', 10)", NEW)["items"]) == 6, g)
+check("...and the games limit goes up", ask("select train_read()", NEW)["a_day"] == 50)
+g = use("OPEN30", NEW)
+check("the same person again: the same answer, nothing more", g["again"] and days_left(NEW, "all") == "30" and the_code("OPEN30")["used"] == 1, g)
+check("an account that isn't new is refused", use("OPEN30", OLD)["says"] == "That code is for new accounts only.")
+check("someone else can use it", use("OPEN30", NEW2)["ok"])
+check("until it has been used enough", "as many times" in use("OPEN30", NEW3)["says"] and "as many times" in ask("select train_code('OPEN30')", ANON)["says"])
+ask(code_save("OPEN30", False, max_uses=None, days=7), ADMIN)
+check("a change is for the next people", use("OPEN30", NEW3)["ok"] and days_left(NEW3, "all") == "7" and days_left(NEW, "all") == "30")
+ask(code_save("OPEN30", False, active=False), ADMIN)
+c = the_code("OPEN30")
+check("switched off, nobody new gets in", "don't know" in ask("select train_code('OPEN30')", ANON)["says"] and c["note"] == "Buea club" and c["days"] == 7
+      and len(c["people"]) == 3 and days_left(NEW2, "all") == "30", c)
+ask(code_save("LATE", bundle="attack", closes_at="2020-01-01T00:00:00Z"), ADMIN)
+check("a code past its day has ended", use("LATE", OLD)["says"] == "That code has ended.")
+
+ask(code_save("HALF", off=50, days=60), ADMIN)
+check("a code can be a lower price only", use("HALF", OLD)["ok"] and days_left(OLD, "all") == "")
+shop = ask("select train_shop('CM')", OLD)
+x = next(p for p in shop["prices"] if p["bundle"] == "all")
+check("their shop shows it, nobody else's does", (shop["off"], x["amount_minor"], x["full_minor"]) == (50, 100000, 200000)
+      and next(p for p in ask("select train_shop('CM')", ANON)["prices"] if p["bundle"] == "all")["amount_minor"] == 200000, shop)
+ask("select train_admin_shop('CM', true)", ADMIN)
+m = ask("select train_buy('all', 30, 'CM')", OLD)
+check("and their order carries it", m["charge_minor"] == 100000, m)
+ok, out = settle(m["reference"], 100000, fees=3000, currency="XAF", provider="fapshi")
+check("paid at the lower price: open, and the code counts a buyer", ok and days_left(OLD, "all") == "30" and the_code("HALF")["bought"] == 1
+      and books(m["reference"])["platform_revenue"] == -100000, out)
+ask(code_save("MORE", bundle="all", days=10), ADMIN)
+check("a code adds to the end of what they paid for", use("MORE", OLD)["ok"] and days_left(OLD, "all") == "40", days_left(OLD, "all"))
+ask("select train_admin_pay_by('CM', 'link')", ADMIN)
+check("a payment link has one set price, so none is taken off", ask("select train_shop('CM')", OLD)["off"] == 0)
+ask("select train_admin_pay_by('CM', 'checkout')", ADMIN)
+sql(f"update train_code_uses set off_until = now() - interval '1 second' where user_id = '{OLD}' and code = 'HALF'")
+check("the lower price ends on its day", ask("select train_shop('CM')", OLD)["off"] == 0)
+check("whole francs, and never under 100", sql("select private.train_price(100000, 33, 'XAF'), private.train_price(20000, 90, 'XAF'), private.train_price(500, 15, 'USD')")[1]
+      == "67000|10000|425")
+
+ask(f"select train_admin_grant('{GUESS}', 'all')", ADMIN)
+check("not spent on someone who has it all", "already opens" in use("MORE", GUESS)["says"] and the_code("MORE")["used"] == 1)
+ask(code_save("GIFT", bundle="depth"), ADMIN)
+use("GIFT", NEW)
+g = next(x for x in ask(f"select train_admin_customer('{NEW}')", SUPPORT)["grants"] if x["bundle"] == "depth")
+check("no end date, and the console says which code", g["ends_at"] is None and g["code"] == "GIFT", g)
+for _ in range(19):
+    use("WRONG", GUESS)
+ok, out = sql("select train_code_use('WRONG')", GUESS)
+check("twenty guesses an hour", not ok and "too many requests" in out, out)
+
 check("the whole ledger still balances", sql("select coalesce(sum(amount_minor), 0) from private.ledger_entries")[1] == "0")
 
 print(f"\n{sum(results)}/{len(results)} passed")

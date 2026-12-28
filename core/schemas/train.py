@@ -40,6 +40,27 @@ class GrantIn(BaseModel):
     note: Optional[str] = Field(default=None, max_length=300)
 
 
+class CodeIn(BaseModel):
+    """What a referral code gives, and who may use it. Anything left out stays
+    as it is; None clears it (no bundle, no end, no limit)."""
+    model_config = ConfigDict(extra="forbid")
+    bundle: Optional[str] = Field(default=None, min_length=3, max_length=31)
+    open_all: bool = False
+    # Percent off every bundle.
+    off: int = Field(default=0, ge=0, le=90)
+    # How long what it gives lasts, from the day it is used.
+    days: Optional[int] = Field(default=None, ge=1, le=3650)
+    new_only: bool = False
+    max_uses: Optional[int] = Field(default=None, ge=1, le=1_000_000)
+    closes_at: Optional[datetime] = None
+    active: bool = True
+    note: Optional[str] = Field(default=None, max_length=300)
+
+
+class NewCodeIn(CodeIn):
+    code: str = Field(min_length=3, max_length=24, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]+$")
+
+
 Country = Annotated[str, Field(pattern=r"^[A-Z]{2}$")]
 
 

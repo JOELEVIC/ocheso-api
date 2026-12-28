@@ -135,7 +135,7 @@ def test_refunds_and_the_sale_switch(monkeypatch):
 
 CM = {**AUTH, "x-vercel-ip-country": "CM"}
 CM_SHOP = {"country": "CM", "currency": "XAF", "provider": "fapshi", "on_sale": True, "staff": False, "prices": []}
-CM_ORDER = {"reference": REF, "provider": "fapshi", "charge_minor": 200000, "currency": "XAF", "bundle": "all", "name": "Every room",
+CM_ORDER = {"reference": REF, "provider": "fapshi", "charge_minor": 200000, "currency": "XAF", "bundle": "all", "name": "Everything",
             "days": 30, "payer_id": GRANT, "email": None}
 
 
