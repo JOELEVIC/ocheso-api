@@ -8,6 +8,9 @@ our own reader (db/train_plan.sql).
 
 from __future__ import annotations
 
+import pathlib
+import subprocess
+import sys
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
@@ -196,5 +199,11 @@ ask(start.format("chesscom", "dan", 5), DAN)
 check("everyone's ceiling holds too", call("tr-next") == {"work": None} and ask("select train_read()", DAN)["read"]["status"] == "resting")
 ask("select train_forget()", DAN)
 check("letting the plan go stops its read", ask("select train_read()", DAN)["read"]["status"] == "stopped" and sync(DAN) == {"plan": None})
+
+# On 28 Dec 2026 train.sql was applied by itself, and saved plans were refused for two hours.
+alone = subprocess.run(["psql", sys.argv[1], "-X", "-q", "-v", "ON_ERROR_STOP=1", "-1", "-f", str(pathlib.Path(__file__).parent.parent / "train.sql")], capture_output=True, text=True)
+check("train.sql applied alone leaves the plan's functions open", alone.returncode == 0 and sql(
+    "select bool_and(has_function_privilege('authenticated', p.oid, 'execute')) from pg_proc p where p.pronamespace = 'public'::regnamespace"
+    " and p.proname in ('train_sync', 'train_forget', 'train_read', 'train_read_start', 'train_read_stop', 'train_call')")[1] == "t", alone.stderr[-300:])
 
 finish()

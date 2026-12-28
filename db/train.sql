@@ -1326,7 +1326,10 @@ declare f record;
 begin
   for f in select p.oid::regprocedure as sig, n.nspname, p.proname
              from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-            where p.proname like 'train\_%' and n.nspname in ('public', 'private') loop
+            where p.proname like 'train\_%' and n.nspname in ('public', 'private')
+              -- train_plan.sql opens these itself: running this file alone must not close them.
+              and not (n.nspname = 'public' and p.proname in ('train_sync', 'train_forget', 'train_read', 'train_read_start',
+                                                              'train_read_stop', 'train_call')) loop
     execute format('revoke all on function %s from public, anon, authenticated', f.sig);
   end loop;
 end $$;
