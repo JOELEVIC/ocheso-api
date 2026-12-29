@@ -295,3 +295,28 @@ def test_results_go_back_split_by_table_without_the_transient_ones():
 def test_a_personal_event_says_its_time_is_utc():
     data = {**DATA, "org": None, "timezone": None}
     assert mail.render_invite("a@b.co", "en", data)["subject"] == "You're invited: Weekly Blitz, Fri 30 Oct, 18:00 UTC"
+
+
+PASS = {"name": "Everything", "bundle": "all", "currency": "XAF", "ends_at": "2027-02-07T23:30:00+00:00"}
+
+
+def test_a_bundle_receipt_says_what_was_bought_and_what_came_along():
+    paid = {**PASS, "days": 30, "amount_minor": 200000, "reference": "OCH-0123456789ABCDEF",
+            "moved": [{"name": "Depth", "days": 20, "gives": 10}]}
+    r = mail.render({"template": "train_paid", "to": "a@example.com", "data": paid})
+    assert r["subject"] == "Your receipt: Everything, 30 days"
+    # Half past eleven at night in London is the next day in Douala.
+    assert "2,000 FCFA" in r["text"] and "until 8 February 2027" in r["text"] and "OCH-0123456789ABCDEF" in r["text"]
+    assert "The 20 days you had left on Depth became 10 more of Everything." in r["text"]
+    assert "Vous avez payé 2 000 FCFA" in r["text"] and 'lang="fr"' in r["html"]
+    naira = mail.render({"template": "train_paid", "to": "a@example.com", "data": {**paid, "currency": "NGN", "days": 365, "moved": None}})
+    assert "a year" in naira["subject"] and "Merci" not in naira["text"] and "became" not in naira["text"]
+
+
+@pytest.mark.parametrize("template,subject", [("train_ending", "Your Everything bundle ends on 8 February 2027"),
+                                              ("train_ended", "Your Everything bundle has ended")])
+def test_the_end_of_a_bundle_never_sounds_like_a_charge(template, subject):
+    r = mail.render({"template": template, "to": "a@example.com", "data": PASS})
+    assert r["subject"] == subject and "othing" in r["text"] and "/train/bundles#all" in r["text"]
+    assert "Merci" not in r["text"] and 'lang="fr"' in r["html"]
+    assert 'lang="fr"' not in mail.render({"template": template, "to": "a@example.com", "data": {**PASS, "currency": None}})["html"]

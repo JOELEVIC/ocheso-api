@@ -147,3 +147,10 @@ def test_referral_codes(monkeypatch):
     for wrong in ({"off": 100}, {"days": 0}, {"used": 0}, {"max_uses": 0}):
         assert client.patch("/v1/train/admin/codes/OPEN30", headers=AUTH, json=wrong).status_code == 422
     assert client.post("/v1/train/admin/codes", headers=AUTH, json={"code": "a b c"}).status_code == 422
+
+
+def test_your_bundles_and_payments_are_only_yours(monkeypatch):
+    log = install(monkeypatch, {"train_mine": {"passes": [], "payments": []}})
+    assert client.get("/v1/train/mine").status_code == 401
+    assert client.get("/v1/train/mine", headers=AUTH).json() == {"passes": [], "payments": []}
+    assert log[-1] == ("rpc", "user-jwt", "train_mine", {})

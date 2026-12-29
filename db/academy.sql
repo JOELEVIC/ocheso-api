@@ -3347,7 +3347,8 @@ begin
      where id = r.payment_id returning * into p;
     insert into private.mail_outbox (kind, to_user, data)
     values ('academy-refund', p.payer_id, jsonb_build_object('amount_minor', r.amount_minor, 'currency', r.currency,
-                                                             'reference', p.reference, 'to', 'card'));
+                                                             'reference', p.reference, 'to', 'card',
+                                                             'for', p.purpose));
   elsif st = 'failed' then
     select * into p from payments where id = r.payment_id;
     perform private.ac_post(r.currency, 'refund to card failed: to the student''s credit', jsonb_build_array(

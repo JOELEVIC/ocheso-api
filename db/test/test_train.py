@@ -267,7 +267,7 @@ sql("update academy_countries set vat_bps = 750 where code = 'NG'")
 o3 = ask("select train_buy('all', 365, 'NG')", BUYER)
 settle(o3["reference"], 2000000, fees=30000)
 sql("update academy_countries set vat_bps = 0 where code = 'NG'")
-check("everything for a year, VAT inside the price", days_left(BUYER, "all") == "365"
+check("everything for a year, VAT inside the price, and the 60 days of Attack as 36 more", days_left(BUYER, "all") == "401"
       and books(o3["reference"]) == {"provider_clearing": 1970000, "provider_fees": 30000, "platform_revenue": -1860465, "vat_payable": -139535},
       books(o3["reference"]))
 denied("nothing to buy when every room is theirs", "select train_buy('depth', 30, 'NG')", BUYER, "already_yours")
@@ -530,6 +530,120 @@ for _ in range(19):
     use("WRONG", GUESS)
 ok, out = sql("select train_code_use('WRONG')", GUESS)
 check("twenty guesses an hour", not ok and "too many requests" in out, out)
+
+# -- Moving up: what is left of a narrower pass comes along ------------------
+def buy(who: str, bundle: str, days: int, amount: int) -> str:
+    ref = ask(f"select train_buy('{bundle}', {days}, 'CM')", who)["reference"]
+    ok, out = settle(ref, amount, fees=0, currency="XAF", provider="fapshi")
+    if not ok:
+        check(f"buying {bundle}", False, out)
+    return ref
+
+
+def age(who: str, days: int) -> None:
+    sql(f"update train_grants set starts_at = starts_at - interval '{days} days', created_at = created_at - interval '{days} days', "
+        f"ends_at = ends_at - interval '{days} days' where user_id = '{who}'")
+
+
+def mails(who: str, kind: str) -> list:
+    return ask(f"select coalesce(jsonb_agg(data order by id), '[]') from private.mail_outbox where to_user = '{who}' and kind = '{kind}'")
+
+
+# The tests above changed Cameroon's prices: back to 1,000 and 2,000 francs.
+sql("delete from train_prices where country = 'CM'; insert into train_prices values ('CM', 'attack', 30, 100000), "
+    "('CM', 'defence', 30, 100000), ('CM', 'depth', 30, 100000), ('CM', 'all', 30, 200000), ('CM', 'all', 365, 1500000)")
+UP = person("moving_up", "Moving Up")
+first = buy(UP, "depth", 30, 100000)
+check("a receipt goes out once", [(m["name"], m["days"], m["amount_minor"], m["reference"], m["moved"]) for m in mails(UP, "train-paid")]
+      == [("Depth", 30, 100000, first, None)], mails(UP, "train-paid"))
+settle(first, 100000, fees=0, currency="XAF", provider="fapshi")
+check("...not again when the provider repeats itself", len(mails(UP, "train-paid")) == 1)
+age(UP, 10)
+shop = ask("select train_shop('CM')", UP)
+check("the shop says what 20 days of Depth become", shop["moves"] == [{"to": "all", "bundle": "depth", "name": "Depth", "days": 20, "gives": 10}], shop["moves"])
+check("...to nobody else", ask("select train_shop('CM')", ANON)["moves"] == [] and ask("select train_shop('CM')", OLD)["moves"] == [])
+up = buy(UP, "all", 30, 200000)
+check("Everything runs 40 days, and Depth is closed", days_left(UP, "all") == "40" and days_left(UP, "depth") == "", days_left(UP, "all"))
+check("the receipt says so", mails(UP, "train-paid")[1]["moved"] == [{"name": "Depth", "days": 20, "gives": 10}])
+check("...and so does the page they come back to", ask(f"select train_payment('{up}')", UP)["moved_days"] == 10)
+grants = {g["bundle"]: g for g in ask(f"select train_admin_customer('{UP}')", SUPPORT)["grants"]}
+check("the console says where Depth went", grants["depth"]["moved"] == {"days": 10, "name": "Everything"} and grants["all"]["moved"] is None, grants)
+age(UP, 5)
+sql(f"update train_grants set revoked_at = revoked_at - interval '5 days' where user_id = '{UP}' and revoked_at is not null")
+ask(f"select train_admin_refund('{grants['all']['id']}')", ADMIN)
+check("refunded: Depth is back with its 20 days", days_left(UP, "depth") == "20" and days_left(UP, "all") == "", days_left(UP, "depth"))
+
+BACK = person("back", "Going Back")
+buy(BACK, "attack", 30, 100000)
+buy(BACK, "defence", 30, 100000)
+ask(f"select train_admin_grant('{BACK}', 'depth', 20)", ADMIN)
+buy(BACK, "all", 30, 200000)
+check("two passes both come along; a gift runs on", days_left(BACK, "all") == "60" and days_left(BACK, "depth") == "20", days_left(BACK, "all"))
+grants = {g["bundle"]: g for g in ask(f"select train_admin_customer('{BACK}')", SUPPORT)["grants"]}
+ask(f"select train_admin_refund('{grants['attack']['id']}')", ADMIN)
+check("refunding one of them takes its days back out", days_left(BACK, "all") == "45" and days_left(BACK, "attack") == "", days_left(BACK, "all"))
+
+# -- The account page ---------------------------------------------------------
+mine = ask("select train_mine()", BACK)
+check("one line for each bundle that is open", [(p["bundle"], p["active"]) for p in mine["passes"]] == [("depth", True), ("all", True)], mine)
+check("every payment, the refund marked", sorted((p["name"], p["refund"]) for p in mine["payments"])
+      == [("Attack", "pending"), ("Defence", None), ("Everything", None)], mine["payments"])
+denied("a visitor has none", "select train_mine()", ANON, "permission denied")
+who = ask("select train_home()", BACK)["me"]
+check("the app hears who it is", who["display_name"] == "Going Back" and set(who) == {"username", "display_name", "country"}, who)
+check("...and a visitor is nobody", ask("select train_home()", ANON)["me"] is None)
+
+# -- Before the end, and after ------------------------------------------------
+sql("delete from private.mail_outbox")
+SOON = person("soon", "Ending Soon")
+buy(SOON, "attack", 30, 100000)
+tell = lambda: sql("select private.train_pass_mail()")[1]
+told = lambda: (len(mails(SOON, "train-ending")), len(mails(SOON, "train-ended")))
+tell()
+check("thirty days left: nothing to say", told() == (0, 0))
+age(SOON, 27)
+tell(), tell()
+check("three days left: said once", told() == (1, 0) and mails(SOON, "train-ending")[0]["bundle"] == "attack", told())
+buy(SOON, "attack", 30, 100000)
+age(SOON, 4)
+tell()
+check("carried on: the old pass ending is not news", told() == (1, 0), told())
+age(SOON, 26)
+tell()
+check("the next end is", told() == (2, 0), told())
+age(SOON, 4)
+tell(), tell()
+check("ended: said once", told() == (2, 1), told())
+line = ask("select train_mine()", SOON)["passes"]
+check("and the account page still shows it, ended", [(p["bundle"], p["active"]) for p in line] == [("attack", False)] and line[0]["ends_at"], line)
+WIDE = person("wide", "Wide Open")
+ask(f"select train_admin_grant('{WIDE}', 'attack', 30)", ADMIN)
+ask(f"select train_admin_grant('{WIDE}', 'all')", ADMIN)
+age(WIDE, 28)
+check("nothing is said while a wider one keeps it open", tell() == "0")
+WEEK = person("week", "One Week")
+ask(f"select train_admin_grant('{WEEK}', 'all', 7)", ADMIN)
+age(WEEK, 5)
+check("nor about a week's trial", tell() == "0")
+check("one that ended long ago is left alone", sql(f"update train_grants set revoked_at = null, told_end_at = null, "
+      f"ends_at = now() - interval '9 days', starts_at = now() - interval '39 days', created_at = now() - interval '39 days' "
+      f"where user_id = '{SOON}'")[0] and tell() == "0")
+denied("customers can't call it", "select private.train_pass_mail()", SOON, "permission denied")
+
+# -- Usernames ----------------------------------------------------------------
+def signed_up(email: str, name: str | None) -> list:
+    i = str(uuid.uuid4())
+    meta = json.dumps({"full_name": name} if name else {}, ensure_ascii=False)
+    ok, out = sql(f"insert into auth.users (id, email, raw_user_meta_data) values ('{i}', '{email}', '{meta}')")
+    return ask(f"select jsonb_build_array(username, display_name) from profiles where id = '{i}'") if ok else [out, ""]
+
+
+u, d = signed_up("private.person@example.com", None)
+check("a new username says nothing about the email", u.startswith("player_") and d == u and len(u) == 15, (u, d))
+u, d = signed_up("x@example.com", "Élodie Ngo-Béa")
+check("it comes from the name given", u.startswith("elodiengobea_") and d == "Élodie Ngo-Béa", (u, d))
+u, d = signed_up("y@example.com", "Maximiliana Konstantinopolou")
+check("...and always fits", len(u) == 24, u)
 
 check("the whole ledger still balances", sql("select coalesce(sum(amount_minor), 0) from private.ledger_entries")[1] == "0")
 

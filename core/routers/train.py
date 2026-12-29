@@ -41,6 +41,11 @@ def home(db: CallerDb, day: Optional[date] = None):
     return db.rpc("train_home", {"p_day": day.isoformat() if day else None}).execute().data
 
 
+@router.get("/mine", summary="Your bundles and what you paid, for your account page")
+def mine(db: UserDb):
+    return db.rpc("train_mine", {}).execute().data
+
+
 @router.get("/rooms/{room}/{level}", summary="A level's positions, if it's open to you")
 def level(room: Room, level: Level, db: CallerDb):
     return db.rpc("train_level", {"p_room": room, "p_level": level}).execute().data

@@ -263,11 +263,14 @@ def render_invite(to: str, locale: str, data: dict) -> dict:
 
 
 def _notice(subject: str, lines: list[str], link: Optional[tuple[str, str]] = None, org: Optional[str] = None,
-            reply_to: Optional[str] = None) -> dict:
+            reply_to: Optional[str] = None, french: Optional[list[str]] = None) -> dict:
     body = "".join(f'<p style="margin:0 0 12px">{_esc(line)}</p>' for line in lines)
     if link:
         body += (f'<p style="margin:0 0 12px"><a href="{_esc(link[1])}" style="color:#2f55e0">{_esc(link[0])}</a></p>')
-    text = "\n\n".join(lines + ([f"{link[0]}: {link[1]}"] if link else []))
+    text = "\n\n".join(lines + ([f"{link[0]}: {link[1]}"] if link else []) + (french or []))
+    if french:
+        body += '<div lang="fr" style="margin-top:20px;padding-top:16px;border-top:1px solid #dcdcd6">' + "".join(
+            f'<p style="margin:0 0 12px">{_esc(line)}</p>' for line in french) + "</div>"
     return {"subject": subject[:200], "html": _page(body, "en"), "text": text, "org": org, "reply_to": reply_to}
 
 
@@ -327,6 +330,8 @@ def render(message: dict) -> dict:
         )
     if template.startswith("academy_"):
         return _academy(template, data)
+    if template.startswith("train_"):
+        return _train(template, data)
     raise Unrenderable(f"unknown template {template!r}")
 
 
@@ -340,6 +345,72 @@ def naira(minor: Any, currency: str = "NGN") -> str:
         return f"{amount:,.0f} FCFA"
     sign = "₦" if currency == "NGN" else f"{currency} "
     return f"{sign}{amount:,.0f}" if amount == int(amount) else f"{sign}{amount:,.2f}"
+
+
+_LONG = {"en": ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
+                "December"],
+         "fr": ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre",
+                "décembre"]}
+
+
+def _day(at: Any, locale: str) -> str:
+    """27 January 2027, by the clock in Cameroon: a pass has no time zone of its own."""
+    t = ts(at)
+    if t is None:
+        raise Unrenderable("no date")
+    t = t.astimezone(ZoneInfo("Africa/Douala"))
+    return f"{'1er' if locale == 'fr' and t.day == 1 else t.day} {_LONG[locale][t.month - 1]} {t.year}"
+
+
+def _count(n: Any, locale: str = "en") -> str:
+    n = int(n)
+    return f"{n} {'day' if locale == 'en' else 'jour'}{'' if n == 1 else 's'}"
+
+
+def _train(template: str, data: dict) -> dict:
+    """Bundles (db/train.sql): the receipt, and the end of a pass. Customers who
+    paid in francs get the French too. Nobody is told to hurry: a pass that
+    ends costs nothing, and buying early only adds to its end."""
+    name = data.get("name") or "your bundle"
+    fr = data.get("currency") == "XAF"
+    account = ("Your account", f"{settings.SITE_URL}/account")
+    again = ("See the bundles", f"{settings.SITE_URL}/train/bundles" + (f"#{quote(data['bundle'])}" if data.get("bundle") else ""))
+    if template == "train_paid":
+        amount, days, moved = naira(data.get("amount_minor"), data.get("currency") or "NGN"), data.get("days"), data.get("moved") or []
+        length, duree = ("a year", "un an") if days == 365 else (_count(days), _count(days, "fr"))
+        ref = data.get("reference") or "-"
+        lines = [f"Thank you. You paid {amount} for {name}, {length}. It is open now and runs until {_day(data.get('ends_at'), 'en')}."]
+        french = [f"Merci. Vous avez payé {amount.replace(',', ' ')} pour la formule {name}, {duree}. C'est ouvert, jusqu'au {_day(data.get('ends_at'), 'fr')}."]
+        for m in moved:
+            lines.append(f"The {_count(m['days'])} you had left on {m['name']} became {int(m['gives'])} more of {name}.")
+            french.append(f"Les {_count(m['days'], 'fr')} qui vous restaient sur {m['name']} sont devenus "
+                          f"{_count(m['gives'], 'fr')} de plus sur {name}.")
+        lines += ["It ends by itself and never renews. You have 15 days to change your mind and get your money back, until you play a "
+                  "level it opened.", f"Payment reference: {ref}. Keep this email as your receipt."]
+        french += ["Rien ne se renouvelle. Vous avez 15 jours pour changer d'avis et être remboursé, tant que vous n'avez pas joué un "
+                   "niveau ouvert par cette formule.", f"Référence du paiement : {ref}. Gardez cet e-mail comme reçu."]
+        return _notice(f"Your receipt: {name}, {length}", lines, account, french=french if fr else None)
+    if template == "train_ending":
+        return _notice(
+            f"Your {name} bundle ends on {_day(data.get('ends_at'), 'en')}",
+            [f"Your {name} bundle on Ocheso runs until {_day(data.get('ends_at'), 'en')}. It then ends by itself, and nothing is charged.",
+             "Your results and streak stay, and levels 1 to 3 of every exercise stay open.",
+             "If you want to carry on, buy it again whenever you like. More time is added to the end, so you lose nothing by doing it early."],
+            again, french=[
+                f"Votre formule {name} sur Ocheso court jusqu'au {_day(data.get('ends_at'), 'fr')}. Elle s'arrête ensuite toute seule, sans rien vous coûter.",
+                "Vos résultats restent, et les niveaux 1 à 3 de chaque exercice restent ouverts. Si vous reprenez avant la fin, "
+                "le temps s'ajoute à ce qui reste."] if fr else None)
+    if template == "train_ended":
+        return _notice(
+            f"Your {name} bundle has ended",
+            [f"Your {name} bundle on Ocheso ended on {_day(data.get('ends_at'), 'en')}. Nothing was charged.",
+             "Your results and streak are kept, and levels 1 to 3 of every exercise stay open. If you take it again, you go on from the "
+             "level you reached."],
+            again, french=[
+                f"Votre formule {name} sur Ocheso s'est arrêtée le {_day(data.get('ends_at'), 'fr')}. Rien ne vous a été facturé.",
+                "Vos résultats sont gardés, et les niveaux 1 à 3 de chaque exercice restent ouverts. Si vous la reprenez, vous "
+                "continuez au niveau atteint."] if fr else None)
+    raise Unrenderable(f"unknown template {template!r}")
 
 
 def _academy(template: str, data: dict) -> dict:
@@ -408,6 +479,11 @@ def _academy(template: str, data: dict) -> dict:
                        ("Your goals", f"{settings.SITE_URL}/academy/goals"), "Ocheso Academy")
     if template == "academy_refund":
         amount = naira(data.get("amount_minor"), data.get("currency") or "NGN")
+        if data.get("for") == "bundle" and data.get("to") == "card":
+            return _notice(f"Refund of {amount} sent",
+                           [f"We've sent back the {amount} you paid for your bundle, the way you paid it.",
+                            f"Payment reference: {data.get('reference') or '-'}."],
+                           ("Your account", f"{settings.SITE_URL}/account"))
         if data.get("to") == "card":
             return _notice(f"Refund of {amount} confirmed",
                            [f"We've refunded {amount} to the card or account you paid with.",

@@ -193,7 +193,7 @@ no_effect(
 
 check(
     "every account is given a username, so staff can be added by name",
-    value(f"select username from profiles where id = '{PLAYER}'").startswith("player_"),
+    value(f"select username from profiles where id = '{PLAYER}'").startswith("patplayer_"),
 )
 allowed("me() returns the caller's own profile", "select display_name from me()", PLAYER, "Pat P.")
 denied("me() is not available to anonymous visitors", "select * from me()", ANON)

@@ -654,33 +654,32 @@ create trigger tournaments_touch before update on public.tournaments
 -- Every account gets a profile, so there is never a participant with no name to
 -- show. SECURITY DEFINER because the insert happens inside auth's own
 -- transaction, as a role with no rights on public.profiles.
+-- A username from the name given at sign-up, or "player", with a random tail
+-- so two "joel"s never collide. Never from the email address: usernames are
+-- public, and half an address is enough to guess the rest.
+create or replace function private.new_username(p_name text)
+returns text language sql volatile set search_path = public, extensions as $$
+  select case when char_length(s) < 3 then 'player' else s end || '_' || substr(encode(extensions.gen_random_bytes(4), 'hex'), 1, 8)
+    from (select left(regexp_replace(regexp_replace(lower(normalize(coalesce(p_name, ''), NFKD)), E'[\u0300-\u036f]', '', 'g'),
+                                     '[^a-z0-9]+', '', 'g'), 15) as s) x
+$$;
+revoke all on function private.new_username(text) from public, anon, authenticated;
+
 create or replace function public.handle_new_user()
 returns trigger language plpgsql security definer set search_path = public, extensions as $$
 declare
-  base text;
+  given text := nullif(left(btrim(coalesce(new.raw_user_meta_data ->> 'full_name', new.raw_user_meta_data ->> 'name', '')), 60), '');
+  handle text := private.new_username(given);
 begin
-  -- A username from the email's local part, with a random tail so two "joel"s
-  -- never collide. Everyone gets one so organisers can add staff by name -
-  -- looking people up by email instead would need a function that confirms
-  -- whether an address has an account, which is a user-enumeration oracle.
-  base := left(regexp_replace(lower(split_part(coalesce(new.email, ''), '@', 1)), '[^a-z0-9_]+', '', 'g'), 16);
-  if char_length(base) < 3 then
-    base := 'player';
-  end if;
-
-  -- The name shown: the one given at sign-up, or player_xxxxx - never the
+  -- Everyone gets a username so organisers can add staff by name - looking
+  -- people up by email instead would need a function that confirms whether an
+  -- address has an account, which is a user-enumeration oracle.
+  -- The name shown: the one given at sign-up, or the username - never the
   -- email's local part. Organisers now add people by address, and a profile
   -- named "amina.k" beside an invite list would tell them which addresses
   -- already had accounts.
   insert into profiles (id, username, display_name, avatar_url)
-  values (
-    new.id,
-    base || '_' || substr(encode(extensions.gen_random_bytes(3), 'hex'), 1, 5),
-    coalesce(nullif(left(btrim(coalesce(new.raw_user_meta_data ->> 'full_name',
-                                        new.raw_user_meta_data ->> 'name', '')), 60), ''),
-             'player_' || substr(encode(extensions.gen_random_bytes(3), 'hex'), 1, 5)),
-    new.raw_user_meta_data ->> 'avatar_url'
-  )
+  values (new.id, handle, coalesce(given, handle), new.raw_user_meta_data ->> 'avatar_url')
   on conflict (id) do nothing;
   return new;
 end $$;
@@ -694,18 +693,12 @@ create trigger on_auth_user_created after insert on auth.users
 -- staff, since all three reference profiles. Same rules as handle_new_user();
 -- a no-op once everyone has one, so re-applying this file is safe.
 insert into profiles (id, username, display_name, avatar_url)
-select
-  u.id,
-  coalesce(nullif(b.base, ''), 'player') || '_' || substr(encode(extensions.gen_random_bytes(3), 'hex'), 1, 5),
-  coalesce(nullif(left(btrim(coalesce(u.raw_user_meta_data ->> 'full_name',
-                                      u.raw_user_meta_data ->> 'name', '')), 60), ''),
-           'player_' || substr(encode(extensions.gen_random_bytes(3), 'hex'), 1, 5)),
-  u.raw_user_meta_data ->> 'avatar_url'
+select u.id, x.handle, coalesce(x.given, x.handle), u.raw_user_meta_data ->> 'avatar_url'
 from auth.users u
 cross join lateral (
-  select case when char_length(s) < 3 then 'player' else s end as base
-  from (select left(regexp_replace(lower(split_part(coalesce(u.email, ''), '@', 1)), '[^a-z0-9_]+', '', 'g'), 16) as s) raw
-) b
+  select n.given, private.new_username(n.given) as handle
+  from (select nullif(left(btrim(coalesce(u.raw_user_meta_data ->> 'full_name', u.raw_user_meta_data ->> 'name', '')), 60), '') as given) n
+) x
 where not exists (select 1 from profiles p where p.id = u.id)
 on conflict (id) do nothing;
 

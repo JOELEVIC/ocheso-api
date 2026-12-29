@@ -128,6 +128,15 @@ create table if not exists public.train_code_uses (
 );
 create index if not exists train_code_uses_user on public.train_code_uses (user_id);
 alter table public.train_grants add column if not exists code text references public.train_codes(code);
+-- A bought pass whose time went into a wider one (private.train_moves): which,
+-- and how many days it became there. It is closed from that moment.
+alter table public.train_grants add column if not exists moved_to uuid references public.train_grants(id);
+alter table public.train_grants add column if not exists moved_days int;
+-- Its two emails: a few days before the end, and once it has ended.
+alter table public.train_grants add column if not exists told_soon_at timestamptz;
+alter table public.train_grants add column if not exists told_end_at timestamptz;
+create index if not exists train_grants_moved on public.train_grants (moved_to) where moved_to is not null;
+create index if not exists train_grants_ends on public.train_grants (ends_at) where revoked_at is null;
 
 -- Prices (decided 25 Dec 2026). '*' is everywhere without a row of its own:
 -- the price is shown there, but nothing can be bought until that country has a
@@ -459,6 +468,8 @@ begin
   end if;
   return jsonb_build_object(
     'signed_in', me is not null,
+    'me', (select jsonb_build_object('username', p.username, 'display_name', p.display_name, 'country', p.country)
+             from profiles p where p.id = me),
     'free_levels', private.train_free_levels(),
     'per_level', private.train_per_level(), 'pass', private.train_pass(),
     'streak', n,
@@ -521,6 +532,8 @@ returns jsonb language sql stable security definer set search_path = public, ext
                         'created_at', g.created_at, 'ends_at', g.ends_at, 'revoked_at', g.revoked_at,
                         'granted_by', (select username from profiles where id = g.granted_by),
                         'revoked_by', (select username from profiles where id = g.revoked_by),
+                        'moved', case when g.moved_to is not null then jsonb_build_object('days', g.moved_days,
+                                   'name', (select w.name from train_grants m join train_bundles w on w.key = m.bundle where m.id = g.moved_to)) end,
                         -- What the right to a refund turns on: levels past the free ones,
                         -- in this bundle, finished while this pass was open.
                         'played', (select jsonb_build_object('levels', count(*), 'first', min(r.at)) from train_runs r
@@ -842,6 +855,25 @@ begin
 end $$;
 
 -- -----------------------------------------------------------------------------
+-- What is left of someone's bought passes when they buy a wider bundle: worth
+-- the same money there. Twenty days of a bundle at half the price are ten days
+-- of Everything (a started day counts whole). Each pass only counts its own
+-- days: one bought early runs from the end of the one before. Nothing moves
+-- without a 30-day price for both, and what was given free just runs on.
+create or replace function private.train_moves(p_user uuid, p_bundle text, p_country text)
+returns table (grant_id uuid, bundle text, name text, days int, gives int)
+language sql stable security definer set search_path = public, extensions as $$
+  select g.id, g.bundle, b.name, ceil(x.left_days)::int, ceil(x.left_days * a.amount_minor / z.amount_minor)::int
+    from train_grants g
+    join train_orders o on o.grant_id = g.id
+    join train_bundles b on b.key = g.bundle
+    join train_bundles w on w.key = p_bundle and w.rooms @> b.rooms and not b.rooms @> w.rooms
+    join train_prices a on a.country = p_country and a.bundle = b.key and a.days = 30
+    join train_prices z on z.country = p_country and z.bundle = w.key and z.days = 30
+    cross join lateral (select extract(epoch from g.ends_at - greatest(now(), g.ends_at - make_interval(days => o.days))) / 86400 as left_days) x
+   where g.user_id = p_user and g.source = 'purchase' and g.ends_at is not null and private.train_grant_active(g)
+$$;
+
 -- Buying a bundle: a pass that ends by itself, never a subscription
 -- -----------------------------------------------------------------------------
 -- The price where someone is. Staff may look at any country's.
@@ -851,6 +883,12 @@ returns jsonb language sql stable security definer set search_path = public, ext
   select jsonb_build_object('country', h.country, 'currency', h.currency, 'on_sale', h.on_sale, 'provider', h.provider, 'pay_by', h.pay_by,
     'staff', auth.uid() is not null and private.academy_is('support'),
     'off', o.off,
+    -- What the visitor's own passes would add to a wider one.
+    'moves', (select coalesce(jsonb_agg(jsonb_build_object('to', m.wide, 'bundle', m.bundle, 'name', m.name, 'days', m.days, 'gives', m.gives)
+                                        order by m.position), '[]'::jsonb)
+                from (select w.key as wide, b.position, v.bundle, v.name, sum(v.days) as days, sum(v.gives) as gives
+                        from train_bundles w, lateral private.train_moves(auth.uid(), w.key, h.country) v join train_bundles b on b.key = v.bundle
+                       where w.active and auth.uid() is not null group by 1, 2, 3, 4) m),
     -- payable: with payment links, a price without a link can only be looked at.
     'prices', (select coalesce(jsonb_agg(jsonb_build_object('bundle', t.bundle, 'days', t.days,
                                 'amount_minor', private.train_price(t.amount_minor, o.off, h.currency), 'full_minor', t.amount_minor,
@@ -950,6 +988,7 @@ create or replace function public.train_payment(p_reference text)
 returns jsonb language sql stable security definer set search_path = public, extensions as $$
   select jsonb_build_object('reference', p.reference, 'status', p.status, 'provider', p.provider, 'amount_minor', p.charge_minor,
                             'currency', p.currency, 'bundle', o.bundle, 'name', b.name, 'days', o.days, 'ends_at', g.ends_at,
+                            'moved_days', (select sum(m.moved_days) from train_grants m where m.moved_to = g.id),
                             -- Where to pay and the name to type there, until it is paid.
                             'link', case when p.provider = 'fapshi_link' and p.status in ('initialized', 'abandoned') then
                               jsonb_build_object('id', o.link_id, 'url', 'https://pay.fapshi.com/' || o.link_id, 'code', 'OCHESO ' || o.code,
@@ -1065,6 +1104,8 @@ declare
   g    public.train_grants;
   fee  bigint := greatest(coalesce((v ->> 'fees')::bigint, 0), 0);
   vat  bigint;
+  more int;
+  went jsonb;
 begin
   select * into p from payments where id = p_payment;
   select * into o from train_orders where payment_id = p_payment;
@@ -1081,11 +1122,22 @@ begin
     jsonb_build_object('kind', 'provider_fees', 'owner', null, 'amount', fee),
     jsonb_build_object('kind', 'vat_payable', 'owner', null, 'amount', -vat),
     jsonb_build_object('kind', 'platform_revenue', 'owner', null, 'amount', -(p.charge_minor - vat))), null, p.id);
+  -- What was left of narrower passes comes along.
+  select coalesce(sum(m.gives), 0), jsonb_agg(to_jsonb(m)) into more, went from private.train_moves(o.user_id, o.bundle, p.country) m;
   insert into train_grants (user_id, bundle, ends_at, source)
-  select o.user_id, o.bundle, make_interval(days => o.days) + greatest(now(), coalesce(max(x.ends_at), now())), 'purchase'
+  select o.user_id, o.bundle, make_interval(days => o.days + more) + greatest(now(), coalesce(max(x.ends_at), now())), 'purchase'
     from train_grants x where x.user_id = o.user_id and x.bundle = o.bundle and private.train_grant_active(x)
   returning * into g;
   update train_orders set grant_id = g.id where payment_id = p.id;
+  update train_grants t set revoked_at = now(), moved_to = g.id, moved_days = m.gives
+    from jsonb_to_recordset(coalesce(went, '[]'::jsonb)) m(grant_id uuid, gives int) where t.id = m.grant_id;
+  insert into private.mail_outbox (kind, to_user, data)
+  select 'train-paid', o.user_id, jsonb_build_object('name', b.name, 'days', o.days, 'amount_minor', p.charge_minor, 'currency', p.currency,
+           'reference', p.reference, 'ends_at', g.ends_at, 'moved', (
+             select jsonb_agg(jsonb_build_object('name', x.name, 'days', x.days, 'gives', x.gives))
+               from (select m.name, sum(m.days) as days, sum(m.gives) as gives
+                       from jsonb_to_recordset(went) m(name text, days int, gives int) group by 1) x))
+    from train_bundles b where b.key = o.bundle;
   return jsonb_build_object('status', 'settled', 'reference', p.reference, 'outcome', 'bundle');
 end $$;
 
@@ -1118,6 +1170,15 @@ begin
     insert into private.academy_refunds (payment_id, amount_minor, currency, requested_by)
     values (p.id, p.charge_minor, p.currency, auth.uid()) returning * into r;
     update train_grants set revoked_at = coalesce(revoked_at, now()), revoked_by = coalesce(revoked_by, auth.uid()) where id = g.id;
+    -- The passes that went into it are theirs again, with the time they had.
+    update train_grants set ends_at = ends_at + (now() - revoked_at), revoked_at = null, moved_to = null, moved_days = null
+     where moved_to = g.id;
+    -- And one that went into a wider pass takes its days out of that one.
+    if g.moved_to is not null then
+      update train_grants set ends_at = greatest(ends_at - make_interval(days => g.moved_days), now(), starts_at + interval '1 second')
+       where id = g.moved_to and ends_at is not null;
+      update train_grants set moved_to = null, moved_days = null where id = g.id;
+    end if;
     perform private.ac_audit('train.refund', 'train_grant', g.id::text, to_jsonb(g),
                              jsonb_build_object('reference', p.reference, 'amount_minor', p.charge_minor));
   elsif r.status <> 'pending' then
@@ -1319,6 +1380,75 @@ begin
 end $$;
 
 -- -----------------------------------------------------------------------------
+-- What someone has and has paid, for their account page
+-- -----------------------------------------------------------------------------
+create or replace function public.train_mine()
+returns jsonb language plpgsql stable security definer set search_path = public, extensions as $$
+declare me uuid := auth.uid();
+begin
+  if me is null or not exists (select 1 from profiles where id = me and kind = 'account' and closed_at is null) then
+    perform private.ac_fail(401, 'sign_in', 'Sign in to see your training.');
+  end if;
+  return jsonb_build_object(
+    -- One line for each bundle: open, or ended in the last ninety days.
+    'passes', (select coalesce(jsonb_agg(jsonb_build_object('bundle', x.key, 'name', x.name, 'line', x.line, 'active', x.active, 'ends_at', x.ends_at)
+                                         order by x.active desc, x.position), '[]'::jsonb)
+                 from (select b.key, b.name, b.line, b.position, bool_or(private.train_grant_active(g)) as active,
+                              case when not bool_or(private.train_grant_active(g) and g.ends_at is null) then max(g.ends_at) end as ends_at
+                         from train_grants g join train_bundles b on b.key = g.bundle
+                        where g.user_id = me and g.revoked_at is null and (g.ends_at is null or g.ends_at > now() - interval '90 days')
+                        group by 1, 2, 3, 4) x),
+    'payments', (select coalesce(jsonb_agg(jsonb_build_object('reference', p.reference, 'name', b.name, 'days', o.days,
+                          'amount_minor', p.charge_minor, 'currency', p.currency, 'paid_at', p.paid_at,
+                          'refund', (select f.status from private.academy_refunds f where f.payment_id = p.id order by f.created_at desc limit 1))
+                                         order by p.paid_at desc), '[]'::jsonb)
+                   from train_orders o join payments p on p.id = o.payment_id join train_bundles b on b.key = o.bundle
+                  where o.user_id = me and p.paid_at is not null));
+end $$;
+
+-- -----------------------------------------------------------------------------
+-- Before a pass ends, and once it has
+-- -----------------------------------------------------------------------------
+-- Once a day, in the morning in Cameroon. Only for time that really runs out:
+-- nothing is said about a pass while another one keeps the same exercises
+-- open for longer, nor about a trial of a week or less.
+create or replace function private.train_pass_mail()
+returns int language plpgsql security definer set search_path = public, extensions as $$
+declare
+  today date := (now() at time zone 'Africa/Douala')::date;
+  r     record;
+  n     int := 0;
+begin
+  for r in
+    select g.id, g.user_id, g.bundle, b.name, g.ends_at, g.ends_at <= now() as ended,
+           (select p.currency from train_orders o join payments p on p.id = o.payment_id where o.grant_id = g.id) as currency
+      from train_grants g join train_bundles b on b.key = g.bundle
+     where g.revoked_at is null and g.starts_at <= now() and g.ends_at - g.created_at > interval '7 days'
+       and ((g.ends_at > now() and g.told_soon_at is null and (g.ends_at at time zone 'Africa/Douala')::date <= today + 3)
+            or (g.ends_at <= now() and g.ends_at > now() - interval '3 days' and g.told_end_at is null))
+       and not exists (select 1 from train_grants h join train_bundles w on w.key = h.bundle
+                        where h.user_id = g.user_id and h.id <> g.id and h.revoked_at is null and h.starts_at <= now() and w.rooms @> b.rooms
+                          and (h.ends_at is null or (h.ends_at, h.id) > (g.ends_at, g.id)))
+     order by g.ends_at for update of g skip locked
+  loop
+    if r.ended then update train_grants set told_end_at = now() where id = r.id;
+    else update train_grants set told_soon_at = now() where id = r.id; end if;
+    insert into private.mail_outbox (kind, to_user, data)
+    values (case when r.ended then 'train-ended' else 'train-ending' end, r.user_id,
+            jsonb_build_object('name', r.name, 'bundle', r.bundle, 'ends_at', r.ends_at, 'currency', r.currency));
+    n := n + 1;
+  end loop;
+  return n;
+end $$;
+
+do $$
+begin
+  if exists (select 1 from pg_extension where extname = 'pg_cron') then
+    perform cron.schedule('ocheso-train-passes', '0 8 * * *', 'select private.train_pass_mail()');
+  end if;
+end $$;
+
+-- -----------------------------------------------------------------------------
 -- Who may call what
 -- -----------------------------------------------------------------------------
 do $$
@@ -1336,7 +1466,7 @@ end $$;
 grant execute on function public.train_home(date), public.train_level(text, int), public.train_shop(text, boolean),
                           public.train_code(text) to anon, authenticated;
 grant execute on function public.train_finish(text, int, jsonb, date), public.train_recall(date, int), public.train_admin(text),
-                          public.train_code_use(text), public.train_admin_code(text, jsonb, boolean),
+                          public.train_code_use(text), public.train_mine(), public.train_admin_code(text, jsonb, boolean),
                           public.train_admin_customer(uuid),
                           public.train_admin_grant(uuid, text, int, boolean, text),
                           public.train_admin_revoke(uuid), public.train_buy(text, int, text), public.train_payment(text),
